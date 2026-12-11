@@ -10,11 +10,11 @@ import (
 	"backend/utils"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
 type UserController struct {
-	Pool *pgxpool.Pool
+	DB *gorm.DB
 }
 
 type createUserRequest struct {
@@ -48,7 +48,7 @@ func (uc *UserController) ListUsers(c *gin.Context) {
 		partnerID = &pid
 	}
 
-	users, err := models.ListUsers(c.Request.Context(), uc.Pool, roleFilter, partnerID)
+	users, err := models.ListUsers(c.Request.Context(), uc.DB, roleFilter, partnerID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch users"})
 		return
@@ -83,7 +83,7 @@ func (uc *UserController) CreateUser(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "partner_id is required when creating an agent"})
 			return
 		}
-		partner, err := models.FindUserByID(c.Request.Context(), uc.Pool, *partnerID)
+		partner, err := models.FindUserByID(c.Request.Context(), uc.DB, *partnerID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to validate partner"})
 			return
@@ -102,7 +102,7 @@ func (uc *UserController) CreateUser(c *gin.Context) {
 		return
 	}
 
-	user, err := models.CreateUser(c.Request.Context(), uc.Pool, req.Name, strings.ToLower(req.Email), hash, req.Role, partnerID)
+	user, err := models.CreateUser(c.Request.Context(), uc.DB, req.Name, strings.ToLower(req.Email), hash, req.Role, partnerID)
 	if err != nil {
 		if strings.Contains(err.Error(), "duplicate key") {
 			c.JSON(http.StatusConflict, gin.H{"error": "email already exists"})
@@ -128,7 +128,7 @@ func (uc *UserController) UpdateStatus(c *gin.Context) {
 		return
 	}
 
-	target, err := models.FindUserByID(c.Request.Context(), uc.Pool, targetID)
+	target, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
@@ -151,7 +151,7 @@ func (uc *UserController) UpdateStatus(c *gin.Context) {
 		return
 	}
 
-	updated, err := models.UpdateUserStatus(c.Request.Context(), uc.Pool, targetID, req.IsActive)
+	updated, err := models.UpdateUserStatus(c.Request.Context(), uc.DB, targetID, req.IsActive)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user status"})
 		return
@@ -173,7 +173,7 @@ func (uc *UserController) ListPartnerAgents(c *gin.Context) {
 		return
 	}
 
-	agents, err := models.ListUsers(c.Request.Context(), uc.Pool, models.RoleAgent, &partnerID)
+	agents, err := models.ListUsers(c.Request.Context(), uc.DB, models.RoleAgent, &partnerID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch partner agents"})
 		return

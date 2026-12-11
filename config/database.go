@@ -6,136 +6,132 @@ import (
 	"log"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"backend/models"
+
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
-func ConnectDB(cfg *Config) (*pgxpool.Pool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+// ConnectDB opens a GORM connection backed by the pgx stdlib driver.
+func ConnectDB(cfg *Config) (*gorm.DB, error) {
+	db, err := gorm.Open(postgres.Open(cfg.DatabaseURL), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Warn),
+	})
 	if err != nil {
-		return nil, fmt.Errorf("create pgx pool: %w", err)
+		return nil, fmt.Errorf("open gorm: %w", err)
 	}
 
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("get sql.DB: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(20)
+	sqlDB.SetMaxIdleConns(5)
+	sqlDB.SetConnMaxLifetime(time.Hour)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sqlDB.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
 
-	log.Printf("Connected to PostgreSQL (%s:%s/%s)", cfg.DBHost, cfg.DBPort, cfg.DBName)
-	return pool, nil
+	log.Printf("Connected to PostgreSQL (%s:%s/%s) via GORM", cfg.DBHost, cfg.DBPort, cfg.DBName)
+	return db, nil
 }
 
-func MigrateAndSeed(ctx context.Context, pool *pgxpool.Pool) error {
-	schema := `
-	CREATE TABLE IF NOT EXISTS roles (
-		name VARCHAR(32) PRIMARY KEY,
-		description TEXT NOT NULL DEFAULT ''
-	);
+// MigrateAndSeed runs AutoMigrate for every model and seeds roles,
+// permissions, their mappings and the default accounts.
+func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
 
-	CREATE TABLE IF NOT EXISTS permissions (
-		name VARCHAR(64) PRIMARY KEY,
-		description TEXT NOT NULL DEFAULT ''
-	);
-
-	CREATE TABLE IF NOT EXISTS role_permissions (
-		role_name VARCHAR(32) NOT NULL REFERENCES roles(name) ON DELETE CASCADE,
-		permission_name VARCHAR(64) NOT NULL REFERENCES permissions(name) ON DELETE CASCADE,
-		PRIMARY KEY (role_name, permission_name)
-	);
-
-	CREATE TABLE IF NOT EXISTS users (
-		id BIGSERIAL PRIMARY KEY,
-		name VARCHAR(120) NOT NULL,
-		email VARCHAR(160) UNIQUE NOT NULL,
-		password_hash TEXT NOT NULL,
-		role VARCHAR(32) NOT NULL REFERENCES roles(name),
-		partner_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
-		is_active BOOLEAN NOT NULL DEFAULT TRUE,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	);
-
-	CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
-	CREATE INDEX IF NOT EXISTS idx_users_partner_id ON users(partner_id);
-	`
-	if _, err := pool.Exec(ctx, schema); err != nil {
-		return fmt.Errorf("run schema migration: %w", err)
+	if err := db.AutoMigrate(
+		&models.Role{},
+		&models.Permission{},
+		&models.User{},
+		&models.RolePermission{},
+		&models.BalanceTransaction{},
+	); err != nil {
+		return fmt.Errorf("auto migrate: %w", err)
 	}
 
-	roles := []struct {
-		name string
-		desc string
-	}{
-		{"admin", "Full system administration and RBAC management"},
-		{"merchant", "Merchant account with settlement and transaction visibility"},
-		{"partner", "Partner account that can manage multiple assigned agents"},
-		{"agent", "Agent account operating under a parent partner"},
+	// --- Roles ---
+	roles := []models.Role{
+		{Name: "admin", Description: "Full system administration and RBAC management"},
+		{Name: "merchant", Description: "Merchant account with settlement and transaction visibility"},
+		{Name: "partner", Description: "Partner account that can manage multiple assigned agents"},
+		{Name: "agent", Description: "Agent account operating under a parent partner"},
 	}
-	for _, r := range roles {
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO roles (name, description) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`,
-			r.name, r.desc,
-		); err != nil {
-			return fmt.Errorf("seed role %s: %w", r.name, err)
-		}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&roles).Error; err != nil {
+		return fmt.Errorf("seed roles: %w", err)
 	}
 
-	permissions := []struct {
-		name string
-		desc string
-	}{
-		{"dashboard:view", "View dashboard overview"},
-		{"users:read", "View all users"},
-		{"users:create", "Create users of any role"},
-		{"users:update", "Update user status and assignments"},
-		{"roles:read", "View roles and permission matrix"},
-		{"roles:manage", "Modify role permissions"},
-		{"agents:read", "View agents under own partner"},
-		{"agents:manage", "Create and manage agents under own partner"},
-		{"merchants:read", "View merchant accounts"},
-		{"transactions:read", "View gateway transactions"},
+	// --- Permissions ---
+	permissions := []models.Permission{
+		{Name: "dashboard:view", Description: "View dashboard overview"},
+		{Name: "users:read", Description: "View all users"},
+		{Name: "users:create", Description: "Create users of any role"},
+		{Name: "users:update", Description: "Update user status and assignments"},
+		{Name: "roles:read", Description: "View roles and permission matrix"},
+		{Name: "roles:manage", Description: "Modify role permissions"},
+		{Name: "agents:read", Description: "View agents under own partner"},
+		{Name: "agents:manage", Description: "Create and manage agents under own partner"},
+		{Name: "merchants:read", Description: "View merchant accounts"},
+		{Name: "transactions:read", Description: "View gateway transactions"},
+		{Name: "balance:manage", Description: "Add or withdraw account balance and set credit limits"},
+		{Name: "transactions:create", Description: "Request deposits and withdrawals"},
+		{Name: "transactions:approve", Description: "Approve, reject or reverse transactions"},
 	}
-	for _, p := range permissions {
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO permissions (name, description) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`,
-			p.name, p.desc,
-		); err != nil {
-			return fmt.Errorf("seed permission %s: %w", p.name, err)
-		}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&permissions).Error; err != nil {
+		return fmt.Errorf("seed permissions: %w", err)
 	}
 
-	var rpCount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM role_permissions`).Scan(&rpCount); err != nil {
+	// --- Ensure newer permissions are granted on already-seeded databases ---
+	ensure := []models.RolePermission{
+		{RoleName: "admin", PermissionName: "balance:manage"},
+		{RoleName: "admin", PermissionName: "transactions:approve"},
+		{RoleName: "admin", PermissionName: "transactions:create"},
+		{RoleName: "merchant", PermissionName: "transactions:create"},
+		{RoleName: "partner", PermissionName: "transactions:create"},
+		{RoleName: "agent", PermissionName: "transactions:create"},
+	}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&ensure).Error; err != nil {
+		return fmt.Errorf("ensure role permissions: %w", err)
+	}
+
+	// --- Default role→permission mapping (fresh databases only) ---
+	var rpCount int64
+	if err := db.Model(&models.RolePermission{}).Count(&rpCount).Error; err != nil {
 		return fmt.Errorf("count role_permissions: %w", err)
 	}
-	if rpCount == 0 {
-		defaultMapping := map[string][]string{
+	if rpCount <= int64(len(ensure)) {
+		mapping := map[string][]string{
 			"admin": {
 				"dashboard:view", "users:read", "users:create", "users:update",
 				"roles:read", "roles:manage", "agents:read", "agents:manage",
-				"merchants:read", "transactions:read",
+				"merchants:read", "transactions:read", "balance:manage",
+				"transactions:create", "transactions:approve",
 			},
-			"merchant": {"dashboard:view", "transactions:read"},
-			"partner":  {"dashboard:view", "agents:read", "agents:manage", "transactions:read"},
-			"agent":    {"dashboard:view", "transactions:read"},
+			"merchant": {"dashboard:view", "transactions:read", "transactions:create"},
+			"partner":  {"dashboard:view", "agents:read", "agents:manage", "transactions:read", "transactions:create"},
+			"agent":    {"dashboard:view", "transactions:read", "transactions:create"},
 		}
-		for role, perms := range defaultMapping {
-			for _, perm := range perms {
-				if _, err := pool.Exec(ctx,
-					`INSERT INTO role_permissions (role_name, permission_name) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-					role, perm,
-				); err != nil {
-					return fmt.Errorf("seed role_permission %s/%s: %w", role, perm, err)
-				}
+		rows := []models.RolePermission{}
+		for role, perms := range mapping {
+			for _, p := range perms {
+				rows = append(rows, models.RolePermission{RoleName: role, PermissionName: p})
 			}
+		}
+		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
+			return fmt.Errorf("seed default role permissions: %w", err)
 		}
 	}
 
-	var userCount int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&userCount); err != nil {
+	// --- Default accounts (fresh databases only) ---
+	var userCount int64
+	if err := db.Model(&models.User{}).Count(&userCount).Error; err != nil {
 		return fmt.Errorf("count users: %w", err)
 	}
 	if userCount == 0 {
@@ -143,33 +139,24 @@ func MigrateAndSeed(ctx context.Context, pool *pgxpool.Pool) error {
 		if err != nil {
 			return fmt.Errorf("hash default password: %w", err)
 		}
-		passwordHash := string(hash)
+		pw := string(hash)
 
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO users (name, email, password_hash, role) VALUES
-			('System Admin', 'admin@gateway.local', $1, 'admin'),
-			('Acme Merchant', 'merchant@gateway.local', $1, 'merchant')`,
-			passwordHash,
-		); err != nil {
-			return fmt.Errorf("seed admin/merchant: %w", err)
+		admin := models.User{Name: "System Admin", Email: "admin@gateway.local", PasswordHash: pw, Role: "admin"}
+		merchant := models.User{Name: "Acme Merchant", Email: "merchant@gateway.local", PasswordHash: pw, Role: "merchant"}
+		partner := models.User{Name: "Alpha Partner", Email: "partner@gateway.local", PasswordHash: pw, Role: "partner"}
+		if err := db.Create(&[]models.User{admin, merchant, partner}).Error; err != nil {
+			return fmt.Errorf("seed base accounts: %w", err)
 		}
-
-		var partnerID int64
-		if err := pool.QueryRow(ctx,
-			`INSERT INTO users (name, email, password_hash, role)
-			 VALUES ('Alpha Partner', 'partner@gateway.local', $1, 'partner')
-			 RETURNING id`,
-			passwordHash,
-		).Scan(&partnerID); err != nil {
-			return fmt.Errorf("seed partner: %w", err)
+		// partner.ID is populated after Create.
+		var partnerRow models.User
+		if err := db.Where("email = ?", "partner@gateway.local").First(&partnerRow).Error; err != nil {
+			return fmt.Errorf("load seeded partner: %w", err)
 		}
-
-		if _, err := pool.Exec(ctx,
-			`INSERT INTO users (name, email, password_hash, role, partner_id) VALUES
-			('Agent One', 'agent1@gateway.local', $1, 'agent', $2),
-			('Agent Two', 'agent2@gateway.local', $1, 'agent', $2)`,
-			passwordHash, partnerID,
-		); err != nil {
+		agents := []models.User{
+			{Name: "Agent One", Email: "agent1@gateway.local", PasswordHash: pw, Role: "agent", PartnerID: &partnerRow.ID},
+			{Name: "Agent Two", Email: "agent2@gateway.local", PasswordHash: pw, Role: "agent", PartnerID: &partnerRow.ID},
+		}
+		if err := db.Create(&agents).Error; err != nil {
 			return fmt.Errorf("seed agents: %w", err)
 		}
 	}

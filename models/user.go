@@ -2,12 +2,9 @@ package models
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
 const (
@@ -17,19 +14,28 @@ const (
 	RoleAgent    = "agent"
 )
 
+// User is the GORM model for the users table. Fields tagged `gorm:"-"` are
+// computed for the API response and never stored.
 type User struct {
-	ID           int64     `json:"id"`
-	Name         string    `json:"name"`
-	Email        string    `json:"email"`
-	PasswordHash string    `json:"-"`
-	Role         string    `json:"role"`
-	PartnerID    *int64    `json:"partner_id,omitempty"`
-	PartnerName  *string   `json:"partner_name,omitempty"`
-	AgentCount   int       `json:"agent_count"`
-	IsActive     bool      `json:"is_active"`
+	ID           int64     `gorm:"primaryKey" json:"id"`
+	Name         string    `gorm:"size:120;not null" json:"name"`
+	Email        string    `gorm:"size:160;uniqueIndex;not null" json:"email"`
+	PasswordHash string    `gorm:"column:password_hash;not null" json:"-"`
+	Role         string    `gorm:"size:32;index;not null" json:"role"`
+	PartnerID    *int64    `gorm:"column:partner_id;index" json:"partner_id,omitempty"`
+	Balance      float64   `gorm:"type:numeric(14,2);not null;default:0" json:"balance"`
+	Held         float64   `gorm:"type:numeric(14,2);not null;default:0" json:"held"`
+	CreditLimit  float64   `gorm:"column:credit_limit;type:numeric(14,2);not null;default:0" json:"credit_limit"`
+	IsActive     bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+
+	// Computed, not persisted.
+	PartnerName *string `gorm:"-" json:"partner_name,omitempty"`
+	AgentCount  int     `gorm:"-" json:"agent_count"`
 }
+
+func (User) TableName() string { return "users" }
 
 func IsValidRole(role string) bool {
 	switch role {
@@ -40,120 +46,151 @@ func IsValidRole(role string) bool {
 	}
 }
 
-const userSelectColumns = `
-	SELECT
-		u.id,
-		u.name,
-		u.email,
-		u.password_hash,
-		u.role,
-		u.partner_id,
-		p.name AS partner_name,
-		(SELECT COUNT(*) FROM users a WHERE a.partner_id = u.id) AS agent_count,
-		u.is_active,
-		u.created_at,
-		u.updated_at
-	FROM users u
-	LEFT JOIN users p ON p.id = u.partner_id
-`
+// enrichUsers fills PartnerName and AgentCount for a set of users using GORM
+// aggregate queries (no raw row scanning).
+func enrichUsers(ctx context.Context, db *gorm.DB, users []User) error {
+	if len(users) == 0 {
+		return nil
+	}
 
-func scanUser(row pgx.Row) (*User, error) {
+	// Agent counts grouped by partner_id.
+	type countRow struct {
+		PartnerID int64
+		C         int
+	}
+	var counts []countRow
+	if err := db.WithContext(ctx).Model(&User{}).
+		Select("partner_id, COUNT(*) AS c").
+		Where("partner_id IS NOT NULL").
+		Group("partner_id").
+		Scan(&counts).Error; err != nil {
+		return err
+	}
+	countByPartner := make(map[int64]int, len(counts))
+	for _, c := range counts {
+		countByPartner[c.PartnerID] = c.C
+	}
+
+	// Names for every referenced partner.
+	ids := make([]int64, 0)
+	seen := map[int64]bool{}
+	for _, u := range users {
+		if u.PartnerID != nil && !seen[*u.PartnerID] {
+			seen[*u.PartnerID] = true
+			ids = append(ids, *u.PartnerID)
+		}
+	}
+	nameByID := make(map[int64]string)
+	if len(ids) > 0 {
+		type nameRow struct {
+			ID   int64
+			Name string
+		}
+		var names []nameRow
+		if err := db.WithContext(ctx).Model(&User{}).
+			Select("id, name").Where("id IN ?", ids).Scan(&names).Error; err != nil {
+			return err
+		}
+		for _, n := range names {
+			nameByID[n.ID] = n.Name
+		}
+	}
+
+	for i := range users {
+		users[i].AgentCount = countByPartner[users[i].ID]
+		if users[i].PartnerID != nil {
+			if n, ok := nameByID[*users[i].PartnerID]; ok {
+				name := n
+				users[i].PartnerName = &name
+			}
+		}
+	}
+	return nil
+}
+
+func enrichUser(ctx context.Context, db *gorm.DB, u *User) error {
+	tmp := []User{*u}
+	if err := enrichUsers(ctx, db, tmp); err != nil {
+		return err
+	}
+	*u = tmp[0]
+	return nil
+}
+
+// FindUserByEmail returns the user with the given email, or nil if none.
+func FindUserByEmail(ctx context.Context, db *gorm.DB, email string) (*User, error) {
 	var u User
-	err := row.Scan(
-		&u.ID,
-		&u.Name,
-		&u.Email,
-		&u.PasswordHash,
-		&u.Role,
-		&u.PartnerID,
-		&u.PartnerName,
-		&u.AgentCount,
-		&u.IsActive,
-		&u.CreatedAt,
-		&u.UpdatedAt,
-	)
+	err := db.WithContext(ctx).Where("email = ?", email).First(&u).Error
 	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if err := enrichUser(ctx, db, &u); err != nil {
 		return nil, err
 	}
 	return &u, nil
 }
 
-func FindUserByEmail(ctx context.Context, pool *pgxpool.Pool, email string) (*User, error) {
-	row := pool.QueryRow(ctx, userSelectColumns+` WHERE u.email = $1`, email)
-	u, err := scanUser(row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+// FindUserByID returns the user with the given id, or nil if none.
+func FindUserByID(ctx context.Context, db *gorm.DB, id int64) (*User, error) {
+	var u User
+	err := db.WithContext(ctx).First(&u, id).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
 	}
-	return u, err
+	if err := enrichUser(ctx, db, &u); err != nil {
+		return nil, err
+	}
+	return &u, nil
 }
 
-func FindUserByID(ctx context.Context, pool *pgxpool.Pool, id int64) (*User, error) {
-	row := pool.QueryRow(ctx, userSelectColumns+` WHERE u.id = $1`, id)
-	u, err := scanUser(row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	return u, err
-}
-
-func ListUsers(ctx context.Context, pool *pgxpool.Pool, roleFilter string, partnerID *int64) ([]User, error) {
-	query := userSelectColumns + ` WHERE 1=1`
-	args := []any{}
-	argIdx := 1
-
+// ListUsers returns users filtered by role and/or partner, ordered by id.
+func ListUsers(ctx context.Context, db *gorm.DB, roleFilter string, partnerID *int64) ([]User, error) {
+	q := db.WithContext(ctx).Model(&User{}).Order("id ASC")
 	if roleFilter != "" {
-		query += fmt.Sprintf(` AND u.role = $%d`, argIdx)
-		args = append(args, roleFilter)
-		argIdx++
+		q = q.Where("role = ?", roleFilter)
 	}
 	if partnerID != nil {
-		query += fmt.Sprintf(` AND u.partner_id = $%d`, argIdx)
-		args = append(args, *partnerID)
-		argIdx++
+		q = q.Where("partner_id = ?", *partnerID)
 	}
-	query += ` ORDER BY u.id ASC`
-
-	rows, err := pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	users := []User{}
-	for rows.Next() {
-		u, err := scanUser(rows)
-		if err != nil {
-			return nil, err
-		}
-		users = append(users, *u)
-	}
-	return users, rows.Err()
-}
-
-func CreateUser(ctx context.Context, pool *pgxpool.Pool, name, email, passwordHash, role string, partnerID *int64) (*User, error) {
-	var id int64
-	err := pool.QueryRow(ctx,
-		`INSERT INTO users (name, email, password_hash, role, partner_id)
-		 VALUES ($1, $2, $3, $4, $5)
-		 RETURNING id`,
-		name, email, passwordHash, role, partnerID,
-	).Scan(&id)
-	if err != nil {
+	if err := q.Find(&users).Error; err != nil {
 		return nil, err
 	}
-	return FindUserByID(ctx, pool, id)
-}
-
-func UpdateUserStatus(ctx context.Context, pool *pgxpool.Pool, id int64, isActive bool) (*User, error) {
-	tag, err := pool.Exec(ctx,
-		`UPDATE users SET is_active = $1, updated_at = NOW() WHERE id = $2`,
-		isActive, id,
-	)
-	if err != nil {
+	if err := enrichUsers(ctx, db, users); err != nil {
 		return nil, err
 	}
-	if tag.RowsAffected() == 0 {
+	return users, nil
+}
+
+// CreateUser inserts a new user and returns it (enriched).
+func CreateUser(ctx context.Context, db *gorm.DB, name, email, passwordHash, role string, partnerID *int64) (*User, error) {
+	u := User{
+		Name:         name,
+		Email:        email,
+		PasswordHash: passwordHash,
+		Role:         role,
+		PartnerID:    partnerID,
+	}
+	if err := db.WithContext(ctx).Create(&u).Error; err != nil {
+		return nil, err
+	}
+	return FindUserByID(ctx, db, u.ID)
+}
+
+// UpdateUserStatus flips is_active and returns the updated user, or nil if none.
+func UpdateUserStatus(ctx context.Context, db *gorm.DB, id int64, isActive bool) (*User, error) {
+	res := db.WithContext(ctx).Model(&User{}).Where("id = ?", id).Update("is_active", isActive)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
 		return nil, nil
 	}
-	return FindUserByID(ctx, pool, id)
+	return FindUserByID(ctx, db, id)
 }

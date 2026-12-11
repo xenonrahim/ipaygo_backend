@@ -10,12 +10,12 @@ import (
 	"backend/utils"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
 type AuthController struct {
-	Cfg  *config.Config
-	Pool *pgxpool.Pool
+	Cfg *config.Config
+	DB  *gorm.DB
 }
 
 type loginRequest struct {
@@ -30,7 +30,7 @@ func (ac *AuthController) Login(c *gin.Context) {
 		return
 	}
 
-	user, err := models.FindUserByEmail(c.Request.Context(), ac.Pool, req.Email)
+	user, err := models.FindUserByEmail(c.Request.Context(), ac.DB, req.Email)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
@@ -44,7 +44,7 @@ func (ac *AuthController) Login(c *gin.Context) {
 		return
 	}
 
-	perms, err := models.GetRolePermissions(c.Request.Context(), ac.Pool, user.Role)
+	perms, err := models.GetRolePermissions(c.Request.Context(), ac.DB, user.Role)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load permissions"})
 		return
@@ -88,7 +88,7 @@ func (ac *AuthController) Impersonate(c *gin.Context) {
 		return
 	}
 
-	target, err := models.FindUserByID(c.Request.Context(), ac.Pool, targetID)
+	target, err := models.FindUserByID(c.Request.Context(), ac.DB, targetID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
 		return
@@ -102,7 +102,7 @@ func (ac *AuthController) Impersonate(c *gin.Context) {
 		return
 	}
 
-	perms, err := models.GetRolePermissions(c.Request.Context(), ac.Pool, target.Role)
+	perms, err := models.GetRolePermissions(c.Request.Context(), ac.DB, target.Role)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load permissions"})
 		return

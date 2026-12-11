@@ -10,10 +10,10 @@ import (
 	"backend/middleware"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
-func SetupRouter(cfg *config.Config, pool *pgxpool.Pool) *gin.Engine {
+func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	router := gin.Default()
 	router.Use(middleware.CORS(cfg.CORSAllowedOrigins))
 
@@ -25,7 +25,7 @@ func SetupRouter(cfg *config.Config, pool *pgxpool.Pool) *gin.Engine {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
 
-		if err := pool.Ping(ctx); err != nil {
+		if err := sqlPing(ctx, db); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"status":   "error",
 				"database": "disconnected",
@@ -39,16 +39,17 @@ func SetupRouter(cfg *config.Config, pool *pgxpool.Pool) *gin.Engine {
 		})
 	})
 
-	authCtrl := &controllers.AuthController{Cfg: cfg, Pool: pool}
-	userCtrl := &controllers.UserController{Pool: pool}
-	roleCtrl := &controllers.RoleController{Pool: pool}
+	authCtrl := &controllers.AuthController{Cfg: cfg, DB: db}
+	userCtrl := &controllers.UserController{DB: db}
+	roleCtrl := &controllers.RoleController{DB: db}
+	balanceCtrl := &controllers.BalanceController{DB: db}
 
 	api := router.Group("/api")
 	{
 		api.POST("/auth/login", authCtrl.Login)
 
 		protected := api.Group("")
-		protected.Use(middleware.AuthRequired(cfg, pool))
+		protected.Use(middleware.AuthRequired(cfg, db))
 		{
 			protected.GET("/auth/me", authCtrl.Me)
 
@@ -59,10 +60,36 @@ func SetupRouter(cfg *config.Config, pool *pgxpool.Pool) *gin.Engine {
 
 			protected.POST("/users/:id/impersonate", middleware.RequireAnyPermission("users:read"), authCtrl.Impersonate)
 
+			// Instant admin adjustment + credit limit
+			protected.POST("/users/:id/balance", middleware.RequireAnyPermission("balance:manage"), balanceCtrl.AdjustBalance)
+			protected.PUT("/users/:id/credit-limit", middleware.RequireAnyPermission("balance:manage"), balanceCtrl.SetCreditLimit)
+
+			// Deposit / withdrawal requests (merchant, partner, agent, admin)
+			protected.POST("/users/:id/deposit", middleware.RequireAnyPermission("transactions:create"), balanceCtrl.RequestDeposit)
+			protected.POST("/users/:id/withdraw", middleware.RequireAnyPermission("transactions:create"), balanceCtrl.RequestWithdrawal)
+
+			// Review actions (admin)
+			protected.POST("/transactions/:id/approve", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Approve)
+			protected.POST("/transactions/:id/reject", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Reject)
+			protected.POST("/transactions/:id/reverse", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Reverse)
+
+			// Ledger reads
+			protected.GET("/users/:id/transactions", middleware.RequireAnyPermission("transactions:read", "balance:manage"), balanceCtrl.ListUserTransactions)
+			protected.GET("/transactions", middleware.RequireAnyPermission("transactions:read"), balanceCtrl.ListTransactions)
+
 			protected.GET("/roles", middleware.RequireAnyPermission("roles:read"), roleCtrl.ListRoles)
 			protected.PUT("/roles/:role/permissions", middleware.RequireAnyPermission("roles:manage"), roleCtrl.UpdateRolePermissions)
 		}
 	}
 
 	return router
+}
+
+// sqlPing checks the underlying database connection for health probes.
+func sqlPing(ctx context.Context, db *gorm.DB) error {
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.PingContext(ctx)
 }

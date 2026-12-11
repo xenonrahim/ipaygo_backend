@@ -3,13 +3,32 @@ package models
 import (
 	"context"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
-type Permission struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+// Role is the GORM model for the roles table.
+type Role struct {
+	Name        string `gorm:"primaryKey;size:32" json:"name"`
+	Description string `gorm:"not null;default:''" json:"description"`
 }
+
+func (Role) TableName() string { return "roles" }
+
+// Permission is the GORM model for the permissions table.
+type Permission struct {
+	Name        string `gorm:"primaryKey;size:64" json:"name"`
+	Description string `gorm:"not null;default:''" json:"description"`
+}
+
+func (Permission) TableName() string { return "permissions" }
+
+// RolePermission is the join table between roles and permissions.
+type RolePermission struct {
+	RoleName       string `gorm:"primaryKey;size:32;column:role_name" json:"role_name"`
+	PermissionName string `gorm:"primaryKey;size:64;column:permission_name" json:"permission_name"`
+}
+
+func (RolePermission) TableName() string { return "role_permissions" }
 
 type RoleWithPermissions struct {
 	Name        string   `json:"name"`
@@ -17,87 +36,62 @@ type RoleWithPermissions struct {
 	Permissions []string `json:"permissions"`
 }
 
-func GetRolePermissions(ctx context.Context, pool *pgxpool.Pool, roleName string) ([]string, error) {
-	rows, err := pool.Query(ctx,
-		`SELECT permission_name FROM role_permissions WHERE role_name = $1 ORDER BY permission_name ASC`,
-		roleName,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
+// GetRolePermissions returns the permission names granted to a role.
+func GetRolePermissions(ctx context.Context, db *gorm.DB, roleName string) ([]string, error) {
 	perms := []string{}
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		perms = append(perms, p)
-	}
-	return perms, rows.Err()
-}
-
-func ListAllPermissions(ctx context.Context, pool *pgxpool.Pool) ([]Permission, error) {
-	rows, err := pool.Query(ctx, `SELECT name, description FROM permissions ORDER BY name ASC`)
-	if err != nil {
+	if err := db.WithContext(ctx).Model(&RolePermission{}).
+		Where("role_name = ?", roleName).
+		Order("permission_name ASC").
+		Pluck("permission_name", &perms).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return perms, nil
+}
 
+// ListAllPermissions returns every permission in the catalogue.
+func ListAllPermissions(ctx context.Context, db *gorm.DB) ([]Permission, error) {
 	perms := []Permission{}
-	for rows.Next() {
-		var p Permission
-		if err := rows.Scan(&p.Name, &p.Description); err != nil {
-			return nil, err
-		}
-		perms = append(perms, p)
-	}
-	return perms, rows.Err()
-}
-
-func ListRolesWithPermissions(ctx context.Context, pool *pgxpool.Pool) ([]RoleWithPermissions, error) {
-	rows, err := pool.Query(ctx, `SELECT name, description FROM roles ORDER BY name ASC`)
-	if err != nil {
+	if err := db.WithContext(ctx).Order("name ASC").Find(&perms).Error; err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return perms, nil
+}
 
-	var roles []RoleWithPermissions
-	for rows.Next() {
-		var r RoleWithPermissions
-		if err := rows.Scan(&r.Name, &r.Description); err != nil {
-			return nil, err
-		}
-		perms, err := GetRolePermissions(ctx, pool, r.Name)
+// ListRolesWithPermissions returns all roles, each with its permission list.
+func ListRolesWithPermissions(ctx context.Context, db *gorm.DB) ([]RoleWithPermissions, error) {
+	var roles []Role
+	if err := db.WithContext(ctx).Order("name ASC").Find(&roles).Error; err != nil {
+		return nil, err
+	}
+	out := make([]RoleWithPermissions, 0, len(roles))
+	for _, r := range roles {
+		perms, err := GetRolePermissions(ctx, db, r.Name)
 		if err != nil {
 			return nil, err
 		}
-		r.Permissions = perms
-		roles = append(roles, r)
+		out = append(out, RoleWithPermissions{Name: r.Name, Description: r.Description, Permissions: perms})
 	}
-	return roles, rows.Err()
+	return out, nil
 }
 
-func SetRolePermissions(ctx context.Context, pool *pgxpool.Pool, roleName string, permissions []string) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	if _, err := tx.Exec(ctx, `DELETE FROM role_permissions WHERE role_name = $1`, roleName); err != nil {
-		return err
-	}
-
-	for _, perm := range permissions {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO role_permissions (role_name, permission_name) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-			roleName, perm,
-		); err != nil {
+// SetRolePermissions replaces a role's permission set atomically.
+func SetRolePermissions(ctx context.Context, db *gorm.DB, roleName string, permissions []string) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("role_name = ?", roleName).Delete(&RolePermission{}).Error; err != nil {
 			return err
 		}
-	}
-
-	return tx.Commit(ctx)
+		if len(permissions) == 0 {
+			return nil
+		}
+		rows := make([]RolePermission, 0, len(permissions))
+		seen := map[string]bool{}
+		for _, p := range permissions {
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			rows = append(rows, RolePermission{RoleName: roleName, PermissionName: p})
+		}
+		return tx.Create(&rows).Error
+	})
 }

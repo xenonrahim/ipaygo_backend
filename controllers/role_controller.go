@@ -6,11 +6,11 @@ import (
 	"backend/models"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
 type RoleController struct {
-	Pool *pgxpool.Pool
+	DB *gorm.DB
 }
 
 type updateRolePermissionsRequest struct {
@@ -18,13 +18,13 @@ type updateRolePermissionsRequest struct {
 }
 
 func (rc *RoleController) ListRoles(c *gin.Context) {
-	roles, err := models.ListRolesWithPermissions(c.Request.Context(), rc.Pool)
+	roles, err := models.ListRolesWithPermissions(c.Request.Context(), rc.DB)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch roles"})
 		return
 	}
 
-	permissions, err := models.ListAllPermissions(c.Request.Context(), rc.Pool)
+	permissions, err := models.ListAllPermissions(c.Request.Context(), rc.DB)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch permissions"})
 		return
@@ -49,12 +49,12 @@ func (rc *RoleController) UpdateRolePermissions(c *gin.Context) {
 		return
 	}
 
-	if err := models.SetRolePermissions(c.Request.Context(), rc.Pool, roleName, req.Permissions); err != nil {
+	if err := models.SetRolePermissions(c.Request.Context(), rc.DB, roleName, req.Permissions); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update role permissions"})
 		return
 	}
 
-	perms, err := models.GetRolePermissions(c.Request.Context(), rc.Pool, roleName)
+	perms, err := models.GetRolePermissions(c.Request.Context(), rc.DB, roleName)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch updated permissions"})
 		return

@@ -10,7 +10,7 @@ import (
 	"backend/utils"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
 const (
@@ -18,7 +18,7 @@ const (
 	ContextPermissionsKey = "currentPermissions"
 )
 
-func AuthRequired(cfg *config.Config, pool *pgxpool.Pool) gin.HandlerFunc {
+func AuthRequired(cfg *config.Config, db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authHeader := c.GetHeader("Authorization")
 		if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
@@ -33,13 +33,13 @@ func AuthRequired(cfg *config.Config, pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
-		user, err := models.FindUserByID(c.Request.Context(), pool, claims.UserID)
+		user, err := models.FindUserByID(c.Request.Context(), db, claims.UserID)
 		if err != nil || user == nil || !user.IsActive {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "user not found or inactive"})
 			return
 		}
 
-		perms, err := models.GetRolePermissions(c.Request.Context(), pool, user.Role)
+		perms, err := models.GetRolePermissions(c.Request.Context(), db, user.Role)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "failed to load permissions"})
 			return
