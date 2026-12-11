@@ -29,6 +29,13 @@ type updateStatusRequest struct {
 	IsActive bool `json:"is_active"`
 }
 
+type updateUserRequest struct {
+	Name      *string `json:"name"`
+	Role      *string `json:"role"`
+	PartnerID *int64  `json:"partner_id"`
+	IsActive  *bool   `json:"is_active"`
+}
+
 func (uc *UserController) ListUsers(c *gin.Context) {
 	currentUser := middleware.CurrentUser(c)
 	roleFilter := c.Query("role")
@@ -157,6 +164,138 @@ func (uc *UserController) UpdateStatus(c *gin.Context) {
 		return
 	}
 
+	c.JSON(http.StatusOK, gin.H{"user": updated})
+}
+
+// GetUser returns a single account by id (scoped for partners to their agents).
+func (uc *UserController) GetUser(c *gin.Context) {
+	currentUser := middleware.CurrentUser(c)
+	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+		return
+	}
+	target, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	if target == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	if currentUser.Role == models.RolePartner {
+		if target.ID != currentUser.ID && (target.PartnerID == nil || *target.PartnerID != currentUser.ID) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "you can only view your own agents"})
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"user": target})
+}
+
+// UpdateUser applies a partial profile update (name, role, partner, status).
+func (uc *UserController) UpdateUser(c *gin.Context) {
+	currentUser := middleware.CurrentUser(c)
+	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+		return
+	}
+
+	target, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	if target == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+
+	// Partners may only edit their own agents.
+	if currentUser.Role == models.RolePartner {
+		if target.PartnerID == nil || *target.PartnerID != currentUser.ID {
+			c.JSON(http.StatusForbidden, gin.H{"error": "you can only manage your own agents"})
+			return
+		}
+	}
+
+	var req updateUserRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+
+	fields := map[string]any{}
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "name cannot be empty"})
+			return
+		}
+		fields["name"] = name
+	}
+
+	// Role / partner changes are admin-only.
+	newRole := target.Role
+	if req.Role != nil && *req.Role != target.Role {
+		if currentUser.Role != models.RoleAdmin {
+			c.JSON(http.StatusForbidden, gin.H{"error": "only admins can change a role"})
+			return
+		}
+		if !models.IsValidRole(*req.Role) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid role"})
+			return
+		}
+		newRole = *req.Role
+		fields["role"] = newRole
+	}
+
+	if req.PartnerID != nil && currentUser.Role != models.RoleAdmin {
+		c.JSON(http.StatusForbidden, gin.H{"error": "only admins can reassign a partner"})
+		return
+	}
+
+	// Resolve the effective partner assignment.
+	if newRole == models.RoleAgent {
+		var partnerID *int64
+		if req.PartnerID != nil {
+			partnerID = req.PartnerID
+		} else {
+			partnerID = target.PartnerID
+		}
+		if partnerID == nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "an agent must have a partner"})
+			return
+		}
+		partner, err := models.FindUserByID(c.Request.Context(), uc.DB, *partnerID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to validate partner"})
+			return
+		}
+		if partner == nil || partner.Role != models.RolePartner {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "partner_id must reference a valid partner"})
+			return
+		}
+		fields["partner_id"] = *partnerID
+	} else if req.Role != nil || req.PartnerID != nil {
+		// Non-agent roles never carry a partner.
+		fields["partner_id"] = nil
+	}
+
+	if req.IsActive != nil {
+		if targetID == currentUser.ID {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "cannot change your own active status"})
+			return
+		}
+		fields["is_active"] = *req.IsActive
+	}
+
+	updated, err := models.UpdateUserFields(c.Request.Context(), uc.DB, targetID, fields)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"user": updated})
 }
 

@@ -55,6 +55,8 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 
 			protected.GET("/users", middleware.RequireAnyPermission("users:read", "agents:read"), userCtrl.ListUsers)
 			protected.POST("/users", middleware.RequireAnyPermission("users:create", "agents:manage"), userCtrl.CreateUser)
+			protected.GET("/users/:id", middleware.RequireAnyPermission("users:read", "agents:read"), userCtrl.GetUser)
+			protected.PATCH("/users/:id", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateUser)
 			protected.PATCH("/users/:id/status", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateStatus)
 			protected.GET("/partners/:id/agents", middleware.RequireAnyPermission("users:read", "agents:read"), userCtrl.ListPartnerAgents)
 

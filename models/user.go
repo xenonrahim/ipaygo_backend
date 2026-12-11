@@ -183,6 +183,22 @@ func CreateUser(ctx context.Context, db *gorm.DB, name, email, passwordHash, rol
 	return FindUserByID(ctx, db, u.ID)
 }
 
+// UpdateUserFields applies a partial update (name, role, partner_id, is_active)
+// and returns the refreshed user, or nil if the id does not exist.
+func UpdateUserFields(ctx context.Context, db *gorm.DB, id int64, fields map[string]any) (*User, error) {
+	if len(fields) == 0 {
+		return FindUserByID(ctx, db, id)
+	}
+	res := db.WithContext(ctx).Model(&User{}).Where("id = ?", id).Updates(fields)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, nil
+	}
+	return FindUserByID(ctx, db, id)
+}
+
 // UpdateUserStatus flips is_active and returns the updated user, or nil if none.
 func UpdateUserStatus(ctx context.Context, db *gorm.DB, id int64, isActive bool) (*User, error) {
 	res := db.WithContext(ctx).Model(&User{}).Where("id = ?", id).Update("is_active", isActive)
