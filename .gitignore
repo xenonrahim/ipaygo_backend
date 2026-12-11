@@ -1,0 +1,19 @@
+# Compiled binary
+/backend
+*.exe
+*.out
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# Go
+vendor/
+*.test
+*.prof
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
