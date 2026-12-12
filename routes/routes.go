@@ -76,9 +76,19 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.POST("/users/:id/balance", middleware.RequireAnyPermission("balance:manage"), balanceCtrl.AdjustBalance)
 			protected.PUT("/users/:id/credit-limit", middleware.RequireAnyPermission("balance:manage"), balanceCtrl.SetCreditLimit)
 
-			// Deposit / withdrawal requests (merchant, partner, agent, admin)
+			// Deposit / withdrawal requests (merchant, partner, agent, admin).
+			// Pass "draft": true (or ?draft=true) to park one without moving money.
 			protected.POST("/users/:id/deposit", middleware.RequireAnyPermission("transactions:create"), balanceCtrl.RequestDeposit)
 			protected.POST("/users/:id/withdraw", middleware.RequireAnyPermission("transactions:create"), balanceCtrl.RequestWithdrawal)
+
+			// Partner funds (or claws back from) one of its own agents.
+			protected.POST("/users/:id/transfer", middleware.RequireAnyPermission("balance:transfer", "balance:manage"), balanceCtrl.Transfer)
+
+			// Draft handling (the draft's own author, or an admin)
+			protected.PATCH("/transactions/:id", middleware.RequireAnyPermission("transactions:create", "transactions:approve"), balanceCtrl.UpdateDraft)
+			protected.POST("/transactions/:id/submit", middleware.RequireAnyPermission("transactions:create", "transactions:approve"), balanceCtrl.SubmitDraft)
+			protected.DELETE("/transactions/:id", middleware.RequireAnyPermission("transactions:create", "transactions:approve"), balanceCtrl.DeleteDraft)
+			protected.POST("/transactions/:id/cancel", middleware.RequireAnyPermission("transactions:create", "transactions:approve"), balanceCtrl.Cancel)
 
 			// Review actions (admin)
 			protected.POST("/transactions/:id/approve", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Approve)

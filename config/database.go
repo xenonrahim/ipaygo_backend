@@ -42,10 +42,49 @@ func ConnectDB(cfg *Config) (*gorm.DB, error) {
 	return db, nil
 }
 
+// supersededIndexes are indexes earlier versions created by hand on
+// balance_transactions. Each is either covered by a composite index the model
+// now declares, or has to be dropped so AutoMigrate can recreate it as unique.
+var supersededIndexes = []string{
+	"idx_bt_status",                            // prefix of idx_bt_queue
+	"idx_bt_user",                              // prefix of idx_bt_user_id_desc
+	"idx_balance_transactions_status",          // prefix of idx_bt_queue
+	"idx_balance_transactions_user_id",         // prefix of idx_bt_user_id_desc
+	"idx_bt_created",                           // listings order by id, which the primary key covers
+	"idx_bt_reference",                         // replaced by a model-declared unique index
+	"idx_bt_idem",                              // replaced by a model-declared unique index
+	"idx_balance_transactions_reference",       // was non-unique
+	"idx_balance_transactions_idempotency_key", // was non-unique
+}
+
+// dropSupersededIndexes removes them if they are still around.
+func dropSupersededIndexes(db *gorm.DB) error {
+	var exists bool
+	if err := db.Raw("SELECT to_regclass('public.balance_transactions') IS NOT NULL").Scan(&exists).Error; err != nil {
+		return fmt.Errorf("probe balance_transactions: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	for _, name := range supersededIndexes {
+		if err := db.Exec("DROP INDEX IF EXISTS " + name).Error; err != nil {
+			return fmt.Errorf("drop index %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // MigrateAndSeed runs AutoMigrate for every model and seeds roles,
 // permissions, their mappings and the default accounts.
 func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 	db = db.WithContext(ctx)
+
+	// Hand-written indexes from before the move to AutoMigrate are either
+	// duplicated by a composite index now or need recreating as unique, so
+	// clear them out before AutoMigrate lays down the current set.
+	if err := dropSupersededIndexes(db); err != nil {
+		return err
+	}
 
 	if err := db.AutoMigrate(
 		&models.Role{},
@@ -89,6 +128,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		{Name: "balance:manage", Description: "Add or withdraw account balance and set credit limits"},
 		{Name: "transactions:create", Description: "Request deposits and withdrawals"},
 		{Name: "transactions:approve", Description: "Approve, reject or reverse transactions"},
+		{Name: "balance:transfer", Description: "Move own balance to or from an assigned agent"},
 	}
 	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&permissions).Error; err != nil {
 		return fmt.Errorf("seed permissions: %w", err)
@@ -101,6 +141,8 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		{RoleName: "admin", PermissionName: "transactions:create"},
 		{RoleName: "merchant", PermissionName: "transactions:create"},
 		{RoleName: "partner", PermissionName: "transactions:create"},
+		{RoleName: "partner", PermissionName: "balance:transfer"},
+		{RoleName: "admin", PermissionName: "balance:transfer"},
 		{RoleName: "agent", PermissionName: "transactions:create"},
 		{RoleName: "accountant", PermissionName: "dashboard:view"},
 		{RoleName: "accountant", PermissionName: "users:read"},
@@ -122,10 +164,10 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 				"dashboard:view", "users:read", "users:create", "users:update",
 				"roles:read", "roles:manage", "agents:read", "agents:manage",
 				"merchants:read", "transactions:read", "balance:manage",
-				"transactions:create", "transactions:approve",
+				"transactions:create", "transactions:approve", "balance:transfer",
 			},
 			"merchant": {"dashboard:view", "transactions:read", "transactions:create"},
-			"partner":  {"dashboard:view", "agents:read", "agents:manage", "transactions:read", "transactions:create"},
+			"partner":  {"dashboard:view", "agents:read", "agents:manage", "transactions:read", "transactions:create", "balance:transfer"},
 			"agent":    {"dashboard:view", "transactions:read", "transactions:create"},
 		}
 		rows := []models.RolePermission{}
