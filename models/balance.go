@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ type BalanceTransaction struct {
 	Status         string     `gorm:"size:16;index;not null;default:'completed'"`
 	Method         string     `gorm:"size:24;not null;default:'manual'"`
 	Amount         float64    `gorm:"type:numeric(14,2);not null"`
+	BalanceBefore  float64    `gorm:"column:balance_before;type:numeric(14,2);not null;default:0"`
 	BalanceAfter   float64    `gorm:"column:balance_after;type:numeric(14,2);not null;default:0"`
 	HeldAfter      float64    `gorm:"column:held_after;type:numeric(14,2);not null;default:0"`
 	Note           string     `gorm:"not null;default:''"`
@@ -50,46 +52,71 @@ type BalanceTransaction struct {
 	ReviewedBy     *int64     `gorm:"column:reviewed_by"`
 	ReviewedAt     *time.Time `gorm:"column:reviewed_at"`
 	IdempotencyKey *string    `gorm:"column:idempotency_key;index"`
-	CreatedAt      time.Time
+	CounterpartyID *int64     `gorm:"column:counterparty_id"`
+	MFSAccountID     *int64     `gorm:"column:mfs_account_id"`
+	MFSNumber        string     `gorm:"column:mfs_number;size:24;not null;default:''"`
+	MFSProvider      string     `gorm:"column:mfs_provider;size:16;not null;default:''"`
+	MFSType          string     `gorm:"column:mfs_type;size:16;not null;default:''"`
+	ChargeAmount     float64    `gorm:"column:charge_amount;type:numeric(14,2);not null;default:0"`
+	CommissionAmount float64    `gorm:"column:commission_amount;type:numeric(14,2);not null;default:0"`
+	AdminProfit      float64    `gorm:"column:admin_profit;type:numeric(14,2);not null;default:0"`
+	MirrorOf         *int64     `gorm:"column:mirror_of"`
+	CreatedAt        time.Time
 }
 
 func (BalanceTransaction) TableName() string { return "balance_transactions" }
 
 // TransactionView is the enriched API shape (with joined account/actor names).
 type TransactionView struct {
-	ID            int64      `gorm:"column:id" json:"id"`
-	Reference     string     `gorm:"column:reference" json:"reference"`
-	UserID        int64      `gorm:"column:user_id" json:"user_id"`
-	UserName      string     `gorm:"column:user_name" json:"user_name"`
-	UserRole      string     `gorm:"column:user_role" json:"user_role"`
-	Kind          string     `gorm:"column:kind" json:"kind"`
-	Type          string     `gorm:"column:type" json:"type"`
-	Status        string     `gorm:"column:status" json:"status"`
-	Method        string     `gorm:"column:method" json:"method"`
-	Amount        float64    `gorm:"column:amount" json:"amount"`
-	BalanceAfter  float64    `gorm:"column:balance_after" json:"balance_after"`
-	HeldAfter     float64    `gorm:"column:held_after" json:"held_after"`
-	Note          string     `gorm:"column:note" json:"note"`
-	ReversalOf    *int64     `gorm:"column:reversal_of" json:"reversal_of,omitempty"`
-	RequestedBy   *int64     `gorm:"column:requested_by" json:"requested_by,omitempty"`
-	RequestedName *string    `gorm:"column:requested_by_name" json:"requested_by_name,omitempty"`
-	CreatedBy     *int64     `gorm:"column:created_by" json:"created_by,omitempty"`
-	CreatedByName *string    `gorm:"column:created_by_name" json:"created_by_name,omitempty"`
-	ReviewedBy    *int64     `gorm:"column:reviewed_by" json:"reviewed_by,omitempty"`
-	ReviewedName  *string    `gorm:"column:reviewed_by_name" json:"reviewed_by_name,omitempty"`
-	ReviewedAt    *time.Time `gorm:"column:reviewed_at" json:"reviewed_at,omitempty"`
-	CreatedAt     time.Time  `gorm:"column:created_at" json:"created_at"`
+	ID               int64      `gorm:"column:id" json:"id"`
+	Reference        string     `gorm:"column:reference" json:"reference"`
+	UserID           int64      `gorm:"column:user_id" json:"user_id"`
+	UserName         string     `gorm:"column:user_name" json:"user_name"`
+	UserRole         string     `gorm:"column:user_role" json:"user_role"`
+	Kind             string     `gorm:"column:kind" json:"kind"`
+	Type             string     `gorm:"column:type" json:"type"`
+	Status           string     `gorm:"column:status" json:"status"`
+	Method           string     `gorm:"column:method" json:"method"`
+	Amount           float64    `gorm:"column:amount" json:"amount"`
+	BalanceBefore    float64    `gorm:"column:balance_before" json:"balance_before"`
+	BalanceAfter     float64    `gorm:"column:balance_after" json:"balance_after"`
+	HeldAfter        float64    `gorm:"column:held_after" json:"held_after"`
+	Note             string     `gorm:"column:note" json:"note"`
+	ReversalOf       *int64     `gorm:"column:reversal_of" json:"reversal_of,omitempty"`
+	RequestedBy      *int64     `gorm:"column:requested_by" json:"requested_by,omitempty"`
+	RequestedName    *string    `gorm:"column:requested_by_name" json:"requested_by_name,omitempty"`
+	CreatedBy        *int64     `gorm:"column:created_by" json:"created_by,omitempty"`
+	CreatedByName    *string    `gorm:"column:created_by_name" json:"created_by_name,omitempty"`
+	ReviewedBy       *int64     `gorm:"column:reviewed_by" json:"reviewed_by,omitempty"`
+	ReviewedName     *string    `gorm:"column:reviewed_by_name" json:"reviewed_by_name,omitempty"`
+	ReviewedAt       *time.Time `gorm:"column:reviewed_at" json:"reviewed_at,omitempty"`
+	CounterpartyID   *int64     `gorm:"column:counterparty_id" json:"counterparty_id,omitempty"`
+	CounterpartyName *string    `gorm:"column:counterparty_name" json:"counterparty_name,omitempty"`
+	CounterpartyRole *string    `gorm:"column:counterparty_role" json:"counterparty_role,omitempty"`
+	MFSNumber        string     `gorm:"column:mfs_number" json:"mfs_number,omitempty"`
+	MFSProvider      string     `gorm:"column:mfs_provider" json:"mfs_provider,omitempty"`
+	MFSType          string     `gorm:"column:mfs_type" json:"mfs_type,omitempty"`
+	ChargeAmount     float64    `gorm:"column:charge_amount" json:"charge_amount"`
+	CommissionAmount float64    `gorm:"column:commission_amount" json:"commission_amount"`
+	AdminProfit      float64    `gorm:"column:admin_profit" json:"admin_profit"`
+	MirrorOf         *int64     `gorm:"column:mirror_of" json:"mirror_of,omitempty"`
+	CreatedAt        time.Time  `gorm:"column:created_at" json:"created_at"`
 }
 
 const viewSelect = `
 	t.id, t.reference, t.user_id, u.name AS user_name, u.role AS user_role,
 	t.kind, t.type, t.status, t.method,
-	t.amount::float8 AS amount, t.balance_after::float8 AS balance_after, t.held_after::float8 AS held_after,
+	t.amount::float8 AS amount, t.balance_before::float8 AS balance_before, t.balance_after::float8 AS balance_after, t.held_after::float8 AS held_after,
 	t.note, t.reversal_of,
 	t.requested_by, rq.name AS requested_by_name,
 	t.created_by, cb.name AS created_by_name,
 	t.reviewed_by, rv.name AS reviewed_by_name,
-	t.reviewed_at, t.created_at`
+	t.reviewed_at,
+	t.counterparty_id, cp.name AS counterparty_name, cp.role AS counterparty_role,
+	t.mfs_number, t.mfs_provider, t.mfs_type,
+	t.charge_amount::float8 AS charge_amount, t.commission_amount::float8 AS commission_amount, t.admin_profit::float8 AS admin_profit,
+	t.mirror_of,
+	t.created_at`
 
 func viewQuery(ctx context.Context, db *gorm.DB) *gorm.DB {
 	return db.WithContext(ctx).
@@ -98,6 +125,7 @@ func viewQuery(ctx context.Context, db *gorm.DB) *gorm.DB {
 		Joins("LEFT JOIN users rq ON rq.id = t.requested_by").
 		Joins("LEFT JOIN users cb ON cb.id = t.created_by").
 		Joins("LEFT JOIN users rv ON rv.id = t.reviewed_by").
+		Joins("LEFT JOIN users cp ON cp.id = t.counterparty_id").
 		Select(viewSelect)
 }
 
@@ -125,11 +153,64 @@ func createTxn(tx *gorm.DB, bt *BalanceTransaction) error {
 
 func ptr[T any](v T) *T { return &v }
 
+func absf(v float64) float64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// postMirrors applies the opposite settlement to the counterparty cash point
+// (agent or partner) and, when the counterparty is an agent, to its partner —
+// the "partner also mirrors" rule. Each move records its own ledger entry.
+func postMirrors(tx *gorm.DB, counterpartyID int64, delta float64, kind string, mirrorOf, merchantUserID, actorID int64, mfsNumber, mfsProvider, mfsType string) error {
+	var owner User
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&owner, counterpartyID).Error; err != nil {
+		return err
+	}
+	targets := []int64{owner.ID}
+	if owner.Role == RoleAgent && owner.PartnerID != nil {
+		targets = append(targets, *owner.PartnerID)
+	}
+	dir := "credit"
+	if delta < 0 {
+		dir = "debit"
+	}
+	for _, tid := range targets {
+		var u User
+		if tid == owner.ID {
+			u = owner
+		} else {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&u, tid).Error; err != nil {
+				return err
+			}
+		}
+		newBal := round2(u.Balance + delta)
+		if err := tx.Model(&User{}).Where("id = ?", tid).Update("balance", newBal).Error; err != nil {
+			return err
+		}
+		m := &BalanceTransaction{
+			UserID: tid, Kind: kind, Type: dir, Status: StatusCompleted, Method: "mirror",
+			Amount: round2(absf(delta)), BalanceBefore: round2(u.Balance), BalanceAfter: newBal, HeldAfter: round2(u.Held),
+			Note: "settlement mirror", MirrorOf: &mirrorOf, CounterpartyID: &merchantUserID,
+			MFSNumber: mfsNumber, MFSProvider: mfsProvider, MFSType: mfsType,
+			RequestedBy: &actorID, CreatedBy: &actorID, ReviewedBy: &actorID, ReviewedAt: ptr(time.Now()),
+		}
+		if err := createTxn(tx, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // -------------------------------------------------------------------------
 // Instant admin adjustment
 // -------------------------------------------------------------------------
 
 func AdjustBalance(ctx context.Context, db *gorm.DB, userID int64, delta float64, note string, actorID int64) (*User, *TransactionView, error) {
+	if delta == 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return nil, nil, ErrNotPending
+	}
 	var txnID int64
 	var missing bool
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -154,7 +235,7 @@ func AdjustBalance(ctx context.Context, db *gorm.DB, userID int64, delta float64
 		}
 		bt := &BalanceTransaction{
 			UserID: userID, Kind: TxnAdjustment, Type: dir, Status: StatusCompleted,
-			Method: "manual", Amount: round2(amount), BalanceAfter: newBalance, HeldAfter: round2(held),
+			Method: "manual", Amount: round2(amount), BalanceBefore: round2(balance), BalanceAfter: newBalance, HeldAfter: round2(held),
 			Note: note, RequestedBy: &actorID, CreatedBy: &actorID, ReviewedBy: &actorID, ReviewedAt: ptr(time.Now()),
 		}
 		if err := createTxn(tx, bt); err != nil {
@@ -170,15 +251,52 @@ func AdjustBalance(ctx context.Context, db *gorm.DB, userID int64, delta float64
 // Deposit request — pending credit, no movement until approved.
 // -------------------------------------------------------------------------
 
-func CreateDeposit(ctx context.Context, db *gorm.DB, userID int64, amount float64, method, note string, requestedBy int64, idemKey string) (*User, *TransactionView, error) {
-	return createMove(ctx, db, userID, amount, method, note, requestedBy, idemKey, true)
+func CreateDeposit(ctx context.Context, db *gorm.DB, userID int64, amount float64, method, mfsType, note, mfsNumber string, requestedBy int64, idemKey string) (*User, *TransactionView, error) {
+	return createMove(ctx, db, userID, amount, method, mfsType, note, mfsNumber, requestedBy, idemKey, true)
 }
 
-func CreateWithdrawal(ctx context.Context, db *gorm.DB, userID int64, amount float64, method, note string, requestedBy int64, idemKey string) (*User, *TransactionView, error) {
-	return createMove(ctx, db, userID, amount, method, note, requestedBy, idemKey, false)
+func CreateWithdrawal(ctx context.Context, db *gorm.DB, userID int64, amount float64, method, mfsType, note, mfsNumber string, requestedBy int64, idemKey string) (*User, *TransactionView, error) {
+	return createMove(ctx, db, userID, amount, method, mfsType, note, mfsNumber, requestedBy, idemKey, false)
 }
 
-func createMove(ctx context.Context, db *gorm.DB, userID int64, amount float64, method, note string, requestedBy int64, idemKey string, isDeposit bool) (*User, *TransactionView, error) {
+func createMove(ctx context.Context, db *gorm.DB, userID int64, amount float64, method, explicitMFSType, note, mfsNumber string, requestedBy int64, idemKey string, isDeposit bool) (*User, *TransactionView, error) {
+	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return nil, nil, ErrOverCreditLimit
+	}
+	// Resolve the MFS cash point (agent/partner) this request routes through.
+	var counterpartyID, mfsAccountID *int64
+	var mfsProvider, mfsType string
+	var counterpartyCommPct float64
+	if strings.TrimSpace(mfsNumber) != "" {
+		acc, owner, err := FindMFSByNumber(ctx, db, mfsNumber)
+		if err != nil {
+			return nil, nil, err
+		}
+		if owner.ID == userID {
+			return nil, nil, ErrMFSOwnerRole
+		}
+		cid, aid := owner.ID, acc.ID
+		counterpartyID, mfsAccountID, mfsProvider, mfsType = &cid, &aid, acc.Provider, acc.AccountType
+		cpRates, err := ResolveEffectiveRates(ctx, db, *owner, acc.Provider, acc.AccountType)
+		if err != nil {
+			return nil, nil, err
+		}
+		if isDeposit {
+			counterpartyCommPct = cpRates.DepositCommissionPct
+		} else {
+			counterpartyCommPct = cpRates.WithdrawCommissionPct
+		}
+	} else {
+		m := strings.ToLower(strings.TrimSpace(method))
+		if IsValidMFSProvider(m) {
+			mfsProvider = m
+		}
+		t := strings.ToLower(strings.TrimSpace(explicitMFSType))
+		if IsValidMFSType(t) {
+			mfsType = t
+		}
+	}
+
 	if idemKey != "" {
 		var existing BalanceTransaction
 		e := db.WithContext(ctx).Where("idempotency_key = ?", idemKey).First(&existing).Error
@@ -201,28 +319,54 @@ func createMove(ctx context.Context, db *gorm.DB, userID int64, amount float64, 
 		idem = &idemKey
 	}
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		balance, held, creditLimit, found, err := lockUser(tx, userID)
-		if err != nil {
-			return err
-		}
-		if !found {
+		var u User
+		e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&u, userID).Error
+		if errors.Is(e, gorm.ErrRecordNotFound) {
 			missing = true
 			return nil
 		}
+		if e != nil {
+			return e
+		}
+		balance, held, creditLimit := u.Balance, u.Held, u.CreditLimit
+
+		uRates, err := ResolveEffectiveRates(ctx, tx, u, mfsProvider, mfsType)
+		if err != nil {
+			return err
+		}
+		chargePct := uRates.WithdrawChargePct
+		commPct := counterpartyCommPct
+		if isDeposit {
+			chargePct = uRates.DepositChargePct
+		}
+		if counterpartyID == nil {
+			if isDeposit {
+				commPct = uRates.DepositCommissionPct
+			} else {
+				commPct = uRates.WithdrawCommissionPct
+			}
+		}
+		charge := round2(amount * chargePct / 100)
+		commission := round2(amount * commPct / 100)
+		adminProfit := round2(charge - commission)
+
 		bt := &BalanceTransaction{
 			UserID: userID, Status: StatusPending, Method: orDefault(method, "bank"),
-			Amount: round2(amount), Note: note, RequestedBy: &requestedBy, CreatedBy: &requestedBy,
-			IdempotencyKey: idem,
+			Amount: round2(amount), BalanceBefore: round2(balance), ChargeAmount: charge, CommissionAmount: commission, AdminProfit: adminProfit,
+			Note: note, RequestedBy: &requestedBy, CreatedBy: &requestedBy,
+			IdempotencyKey: idem, CounterpartyID: counterpartyID, MFSAccountID: mfsAccountID,
+			MFSNumber: strings.TrimSpace(mfsNumber), MFSProvider: mfsProvider, MFSType: mfsType,
 		}
 		if isDeposit {
 			bt.Kind, bt.Type = TxnDeposit, "credit"
 			bt.BalanceAfter, bt.HeldAfter = round2(balance), round2(held)
 		} else {
-			newBalance := round2(balance - amount)
+			totalHold := round2(amount + charge)
+			newBalance := round2(balance - totalHold)
 			if newBalance < -creditLimit {
 				return ErrOverCreditLimit
 			}
-			newHeld := round2(held + amount)
+			newHeld := round2(held + totalHold)
 			if err := tx.Model(&User{}).Where("id = ?", userID).
 				Updates(map[string]any{"balance": newBalance, "held": newHeld}).Error; err != nil {
 				return err
@@ -265,11 +409,17 @@ func ApproveTransaction(ctx context.Context, db *gorm.DB, txnID, reviewerID int6
 			return ErrTxnNotFound
 		}
 		var newBalance, newHeld float64
+		updates := map[string]any{
+			"status": StatusCompleted, "reviewed_by": reviewerID, "reviewed_at": time.Now(),
+		}
 		switch bt.Kind {
 		case TxnDeposit:
-			newBalance, newHeld = round2(balance+bt.Amount), round2(held)
+			netCredit := round2(bt.Amount - bt.ChargeAmount)
+			newBalance, newHeld = round2(balance+netCredit), round2(held)
+			updates["balance_before"] = round2(balance)
 		case TxnWithdrawal:
-			newBalance, newHeld = round2(balance), round2(held-bt.Amount)
+			totalHold := round2(bt.Amount + bt.ChargeAmount)
+			newBalance, newHeld = round2(balance), round2(held-totalHold)
 		default:
 			return ErrNotPending
 		}
@@ -277,10 +427,22 @@ func ApproveTransaction(ctx context.Context, db *gorm.DB, txnID, reviewerID int6
 			Updates(map[string]any{"balance": newBalance, "held": newHeld}).Error; err != nil {
 			return err
 		}
-		return tx.Model(&BalanceTransaction{}).Where("id = ?", txnID).Updates(map[string]any{
-			"status": StatusCompleted, "balance_after": newBalance, "held_after": newHeld,
-			"reviewed_by": reviewerID, "reviewed_at": time.Now(),
-		}).Error
+		updates["balance_after"] = newBalance
+		updates["held_after"] = newHeld
+		if err := tx.Model(&BalanceTransaction{}).Where("id = ?", txnID).Updates(updates).Error; err != nil {
+			return err
+		}
+		// Mirror the settlement onto the agent/partner cash point (opposite sign + commission).
+		if bt.CounterpartyID != nil {
+			mirrorDelta := round2(-bt.Amount + bt.CommissionAmount)
+			if bt.Kind == TxnWithdrawal {
+				mirrorDelta = round2(bt.Amount + bt.CommissionAmount)
+			}
+			if err := postMirrors(tx, *bt.CounterpartyID, mirrorDelta, bt.Kind, bt.ID, bt.UserID, reviewerID, bt.MFSNumber, bt.MFSProvider, bt.MFSType); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return finish(ctx, db, userID, txnID, false, err)
 }
@@ -308,7 +470,8 @@ func RejectTransaction(ctx context.Context, db *gorm.DB, txnID, reviewerID int64
 		}
 		newBalance, newHeld := round2(balance), round2(held)
 		if bt.Kind == TxnWithdrawal {
-			newBalance, newHeld = round2(balance+bt.Amount), round2(held-bt.Amount)
+			totalHold := round2(bt.Amount + bt.ChargeAmount)
+			newBalance, newHeld = round2(balance+totalHold), round2(held-totalHold)
 			if err := tx.Model(&User{}).Where("id = ?", bt.UserID).
 				Updates(map[string]any{"balance": newBalance, "held": newHeld}).Error; err != nil {
 				return err
@@ -336,7 +499,7 @@ func ReverseTransaction(ctx context.Context, db *gorm.DB, txnID, actorID int64, 
 			}
 			return e
 		}
-		if orig.Status != StatusCompleted || orig.Kind == TxnReversal {
+		if orig.Status != StatusCompleted || orig.Kind == TxnReversal || orig.MirrorOf != nil {
 			return ErrNotReversible
 		}
 		userID = orig.UserID
@@ -347,10 +510,10 @@ func ReverseTransaction(ctx context.Context, db *gorm.DB, txnID, actorID int64, 
 		if !found {
 			return ErrTxnNotFound
 		}
-		delta := orig.Amount // credit originally added → reversing removes
+		delta := round2(orig.Amount - orig.ChargeAmount) // credit originally added → reversing removes
 		revDir := "debit"
 		if orig.Type == "debit" {
-			delta = -orig.Amount
+			delta = -round2(orig.Amount + orig.ChargeAmount)
 			revDir = "credit"
 		}
 		newBalance := round2(balance - delta)
@@ -365,12 +528,22 @@ func ReverseTransaction(ctx context.Context, db *gorm.DB, txnID, actorID int64, 
 		}
 		rev := &BalanceTransaction{
 			UserID: orig.UserID, Kind: TxnReversal, Type: revDir, Status: StatusCompleted,
-			Method: "manual", Amount: round2(orig.Amount), BalanceAfter: newBalance, HeldAfter: round2(held),
+			Method: "manual", Amount: round2(absf(delta)), BalanceBefore: round2(balance), BalanceAfter: newBalance, HeldAfter: round2(held),
 			Note: orDefault(note, "reversal"), ReversalOf: &txnID,
 			RequestedBy: &actorID, CreatedBy: &actorID, ReviewedBy: &actorID, ReviewedAt: ptr(time.Now()),
 		}
 		if err := createTxn(tx, rev); err != nil {
 			return err
+		}
+		// Reverse the counterparty mirror too.
+		if orig.CounterpartyID != nil {
+			origMirror := round2(-orig.Amount + orig.CommissionAmount)
+			if orig.Kind == TxnWithdrawal {
+				origMirror = round2(orig.Amount + orig.CommissionAmount)
+			}
+			if err := postMirrors(tx, *orig.CounterpartyID, -origMirror, TxnReversal, rev.ID, orig.UserID, actorID, orig.MFSNumber, orig.MFSProvider, orig.MFSType); err != nil {
+				return err
+			}
 		}
 		newID = rev.ID
 		return nil

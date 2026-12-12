@@ -23,10 +23,14 @@ type User struct {
 	PasswordHash string    `gorm:"column:password_hash;not null" json:"-"`
 	Role         string    `gorm:"size:32;index;not null" json:"role"`
 	PartnerID    *int64    `gorm:"column:partner_id;index" json:"partner_id,omitempty"`
-	Balance      float64   `gorm:"type:numeric(14,2);not null;default:0" json:"balance"`
-	Held         float64   `gorm:"type:numeric(14,2);not null;default:0" json:"held"`
-	CreditLimit  float64   `gorm:"column:credit_limit;type:numeric(14,2);not null;default:0" json:"credit_limit"`
-	IsActive     bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
+	Balance               float64   `gorm:"type:numeric(14,2);not null;default:0" json:"balance"`
+	Held                  float64   `gorm:"type:numeric(14,2);not null;default:0" json:"held"`
+	CreditLimit           float64   `gorm:"column:credit_limit;type:numeric(14,2);not null;default:0" json:"credit_limit"`
+	DepositChargePct      float64   `gorm:"column:deposit_charge_pct;type:numeric(6,2);not null;default:0" json:"deposit_charge_pct"`
+	WithdrawChargePct     float64   `gorm:"column:withdraw_charge_pct;type:numeric(6,2);not null;default:0" json:"withdraw_charge_pct"`
+	DepositCommissionPct  float64   `gorm:"column:deposit_commission_pct;type:numeric(6,2);not null;default:0" json:"deposit_commission_pct"`
+	WithdrawCommissionPct float64   `gorm:"column:withdraw_commission_pct;type:numeric(6,2);not null;default:0" json:"withdraw_commission_pct"`
+	IsActive              bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 
@@ -149,10 +153,17 @@ func FindUserByID(ctx context.Context, db *gorm.DB, id int64) (*User, error) {
 	return &u, nil
 }
 
-// ListUsers returns users filtered by role and/or partner, ordered by id.
+// ListUsers returns users filtered by role (including "staff" or "gateway")
+// and/or partner, ordered by id.
 func ListUsers(ctx context.Context, db *gorm.DB, roleFilter string, partnerID *int64) ([]User, error) {
 	q := db.WithContext(ctx).Model(&User{}).Order("id ASC")
-	if roleFilter != "" {
+	switch roleFilter {
+	case "":
+	case "staff":
+		q = q.Where("role NOT IN ?", []string{RoleMerchant, RolePartner, RoleAgent})
+	case "gateway":
+		q = q.Where("role IN ?", []string{RoleMerchant, RolePartner, RoleAgent})
+	default:
 		q = q.Where("role = ?", roleFilter)
 	}
 	if partnerID != nil {
@@ -168,16 +179,50 @@ func ListUsers(ctx context.Context, db *gorm.DB, roleFilter string, partnerID *i
 	return users, nil
 }
 
-// CreateUser inserts a new user and returns it (enriched).
+// CreateUser inserts a new user, inheriting default charge/commission rates (flat and per-MFS/type) from their role.
 func CreateUser(ctx context.Context, db *gorm.DB, name, email, passwordHash, role string, partnerID *int64) (*User, error) {
-	u := User{
-		Name:         name,
-		Email:        email,
-		PasswordHash: passwordHash,
-		Role:         role,
-		PartnerID:    partnerID,
+	rc, err := GetRoleCharge(ctx, db, role)
+	if err != nil {
+		return nil, err
 	}
-	if err := db.WithContext(ctx).Create(&u).Error; err != nil {
+	roleMFS, err := ListRoleMFSCharges(ctx, db, role)
+	if err != nil {
+		return nil, err
+	}
+	u := User{
+		Name:                  name,
+		Email:                 email,
+		PasswordHash:          passwordHash,
+		Role:                  role,
+		PartnerID:             partnerID,
+		DepositChargePct:      rc.DepositChargePct,
+		WithdrawChargePct:     rc.WithdrawChargePct,
+		DepositCommissionPct:  rc.DepositCommissionPct,
+		WithdrawCommissionPct: rc.WithdrawCommissionPct,
+	}
+	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&u).Error; err != nil {
+			return err
+		}
+		if len(roleMFS) > 0 {
+			rows := make([]UserMFSCharge, 0, len(roleMFS))
+			for _, r := range roleMFS {
+				rows = append(rows, UserMFSCharge{
+					UserID:                u.ID,
+					Provider:              r.Provider,
+					MFSType:               r.MFSType,
+					DepositChargePct:      r.DepositChargePct,
+					WithdrawChargePct:     r.WithdrawChargePct,
+					DepositCommissionPct:  r.DepositCommissionPct,
+					WithdrawCommissionPct: r.WithdrawCommissionPct,
+				})
+			}
+			if err := tx.Create(&rows).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return FindUserByID(ctx, db, u.ID)

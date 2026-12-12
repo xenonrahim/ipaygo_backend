@@ -3,18 +3,15 @@ package controllers
 import (
 	"net/http"
 	"strconv"
-	"strings"
 
 	"backend/middleware"
-	"backend/models"
-	"backend/utils"
+	"backend/services"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 type UserController struct {
-	DB *gorm.DB
+	Service *services.UserService
 }
 
 type createUserRequest struct {
@@ -37,16 +34,8 @@ type updateUserRequest struct {
 }
 
 func (uc *UserController) ListUsers(c *gin.Context) {
-	currentUser := middleware.CurrentUser(c)
-	roleFilter := c.Query("role")
 	var partnerID *int64
-
-	if currentUser.Role == models.RolePartner {
-		// Partners can only list their own agents.
-		pid := currentUser.ID
-		partnerID = &pid
-		roleFilter = models.RoleAgent
-	} else if pidStr := c.Query("partner_id"); pidStr != "" {
+	if pidStr := c.Query("partner_id"); pidStr != "" {
 		pid, err := strconv.ParseInt(pidStr, 10, 64)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid partner_id"})
@@ -55,9 +44,10 @@ func (uc *UserController) ListUsers(c *gin.Context) {
 		partnerID = &pid
 	}
 
-	users, err := models.ListUsers(c.Request.Context(), uc.DB, roleFilter, partnerID)
+	users, err := uc.Service.ListUsers(c.Request.Context(), middleware.CurrentUser(c), c.Query("role"), partnerID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch users"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
@@ -65,57 +55,22 @@ func (uc *UserController) ListUsers(c *gin.Context) {
 }
 
 func (uc *UserController) CreateUser(c *gin.Context) {
-	currentUser := middleware.CurrentUser(c)
 	var req createUserRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	if !models.IsValidRole(req.Role) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid role"})
-		return
-	}
-
-	partnerID := req.PartnerID
-	if currentUser.Role == models.RolePartner {
-		if req.Role != models.RoleAgent {
-			c.JSON(http.StatusForbidden, gin.H{"error": "partners can only create agent accounts"})
-			return
-		}
-		pid := currentUser.ID
-		partnerID = &pid
-	} else if req.Role == models.RoleAgent {
-		if partnerID == nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "partner_id is required when creating an agent"})
-			return
-		}
-		partner, err := models.FindUserByID(c.Request.Context(), uc.DB, *partnerID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to validate partner"})
-			return
-		}
-		if partner == nil || partner.Role != models.RolePartner {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "partner_id must reference a valid partner"})
-			return
-		}
-	} else {
-		partnerID = nil
-	}
-
-	hash, err := utils.HashPassword(req.Password)
+	user, err := uc.Service.CreateUser(c.Request.Context(), middleware.CurrentUser(c), services.CreateUserInput{
+		Name:      req.Name,
+		Email:     req.Email,
+		Password:  req.Password,
+		Role:      req.Role,
+		PartnerID: req.PartnerID,
+	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash password"})
-		return
-	}
-
-	user, err := models.CreateUser(c.Request.Context(), uc.DB, req.Name, strings.ToLower(req.Email), hash, req.Role, partnerID)
-	if err != nil {
-		if strings.Contains(err.Error(), "duplicate key") {
-			c.JSON(http.StatusConflict, gin.H{"error": "email already exists"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
@@ -123,33 +78,10 @@ func (uc *UserController) CreateUser(c *gin.Context) {
 }
 
 func (uc *UserController) UpdateStatus(c *gin.Context) {
-	currentUser := middleware.CurrentUser(c)
 	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
 		return
-	}
-
-	if targetID == currentUser.ID {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "cannot change your own active status"})
-		return
-	}
-
-	target, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
-		return
-	}
-	if target == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
-		return
-	}
-
-	if currentUser.Role == models.RolePartner {
-		if target.PartnerID == nil || *target.PartnerID != currentUser.ID {
-			c.JSON(http.StatusForbidden, gin.H{"error": "you can only manage your own agents"})
-			return
-		}
 	}
 
 	var req updateStatusRequest
@@ -158,9 +90,10 @@ func (uc *UserController) UpdateStatus(c *gin.Context) {
 		return
 	}
 
-	updated, err := models.UpdateUserStatus(c.Request.Context(), uc.DB, targetID, req.IsActive)
+	updated, err := uc.Service.UpdateStatus(c.Request.Context(), middleware.CurrentUser(c), targetID, req.IsActive)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user status"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
@@ -169,55 +102,28 @@ func (uc *UserController) UpdateStatus(c *gin.Context) {
 
 // GetUser returns a single account by id (scoped for partners to their agents).
 func (uc *UserController) GetUser(c *gin.Context) {
-	currentUser := middleware.CurrentUser(c)
 	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
 		return
 	}
-	target, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
+
+	target, err := uc.Service.GetUser(c.Request.Context(), middleware.CurrentUser(c), targetID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	if target == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
-		return
-	}
-	if currentUser.Role == models.RolePartner {
-		if target.ID != currentUser.ID && (target.PartnerID == nil || *target.PartnerID != currentUser.ID) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "you can only view your own agents"})
-			return
-		}
-	}
+
 	c.JSON(http.StatusOK, gin.H{"user": target})
 }
 
 // UpdateUser applies a partial profile update (name, role, partner, status).
 func (uc *UserController) UpdateUser(c *gin.Context) {
-	currentUser := middleware.CurrentUser(c)
 	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
 		return
-	}
-
-	target, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
-		return
-	}
-	if target == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
-		return
-	}
-
-	// Partners may only edit their own agents.
-	if currentUser.Role == models.RolePartner {
-		if target.PartnerID == nil || *target.PartnerID != currentUser.ID {
-			c.JSON(http.StatusForbidden, gin.H{"error": "you can only manage your own agents"})
-			return
-		}
 	}
 
 	var req updateUserRequest
@@ -226,95 +132,32 @@ func (uc *UserController) UpdateUser(c *gin.Context) {
 		return
 	}
 
-	fields := map[string]any{}
-	if req.Name != nil {
-		name := strings.TrimSpace(*req.Name)
-		if name == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "name cannot be empty"})
-			return
-		}
-		fields["name"] = name
-	}
-
-	// Role / partner changes are admin-only.
-	newRole := target.Role
-	if req.Role != nil && *req.Role != target.Role {
-		if currentUser.Role != models.RoleAdmin {
-			c.JSON(http.StatusForbidden, gin.H{"error": "only admins can change a role"})
-			return
-		}
-		if !models.IsValidRole(*req.Role) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid role"})
-			return
-		}
-		newRole = *req.Role
-		fields["role"] = newRole
-	}
-
-	if req.PartnerID != nil && currentUser.Role != models.RoleAdmin {
-		c.JSON(http.StatusForbidden, gin.H{"error": "only admins can reassign a partner"})
-		return
-	}
-
-	// Resolve the effective partner assignment.
-	if newRole == models.RoleAgent {
-		var partnerID *int64
-		if req.PartnerID != nil {
-			partnerID = req.PartnerID
-		} else {
-			partnerID = target.PartnerID
-		}
-		if partnerID == nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "an agent must have a partner"})
-			return
-		}
-		partner, err := models.FindUserByID(c.Request.Context(), uc.DB, *partnerID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to validate partner"})
-			return
-		}
-		if partner == nil || partner.Role != models.RolePartner {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "partner_id must reference a valid partner"})
-			return
-		}
-		fields["partner_id"] = *partnerID
-	} else if req.Role != nil || req.PartnerID != nil {
-		// Non-agent roles never carry a partner.
-		fields["partner_id"] = nil
-	}
-
-	if req.IsActive != nil {
-		if targetID == currentUser.ID {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "cannot change your own active status"})
-			return
-		}
-		fields["is_active"] = *req.IsActive
-	}
-
-	updated, err := models.UpdateUserFields(c.Request.Context(), uc.DB, targetID, fields)
+	updated, err := uc.Service.UpdateUser(c.Request.Context(), middleware.CurrentUser(c), targetID, services.UpdateUserInput{
+		Name:      req.Name,
+		Role:      req.Role,
+		PartnerID: req.PartnerID,
+		IsActive:  req.IsActive,
+	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update user"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
+
 	c.JSON(http.StatusOK, gin.H{"user": updated})
 }
 
 func (uc *UserController) ListPartnerAgents(c *gin.Context) {
-	currentUser := middleware.CurrentUser(c)
 	partnerID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid partner id"})
 		return
 	}
 
-	if currentUser.Role == models.RolePartner && currentUser.ID != partnerID {
-		c.JSON(http.StatusForbidden, gin.H{"error": "cannot view agents of another partner"})
-		return
-	}
-
-	agents, err := models.ListUsers(c.Request.Context(), uc.DB, models.RoleAgent, &partnerID)
+	agents, err := uc.Service.ListPartnerAgents(c.Request.Context(), middleware.CurrentUser(c), partnerID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch partner agents"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 

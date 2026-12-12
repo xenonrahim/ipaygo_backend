@@ -3,30 +3,54 @@ package controllers
 import (
 	"net/http"
 
-	"backend/models"
+	"backend/services"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 type RoleController struct {
-	DB *gorm.DB
+	Service *services.RoleService
 }
 
 type updateRolePermissionsRequest struct {
 	Permissions []string `json:"permissions" binding:"required"`
 }
 
-func (rc *RoleController) ListRoles(c *gin.Context) {
-	roles, err := models.ListRolesWithPermissions(c.Request.Context(), rc.DB)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch roles"})
+type createRoleRequest struct {
+	Name        string   `json:"name" binding:"required"`
+	Description string   `json:"description"`
+	Permissions []string `json:"permissions"`
+}
+
+func (rc *RoleController) CreateRole(c *gin.Context) {
+	var req createRoleRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "role name is required"})
 		return
 	}
-
-	permissions, err := models.ListAllPermissions(c.Request.Context(), rc.DB)
+	role, err := rc.Service.CreateRole(c.Request.Context(), req.Name, req.Description, req.Permissions)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch permissions"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"role": role})
+}
+
+func (rc *RoleController) DeleteRole(c *gin.Context) {
+	if err := rc.Service.DeleteRole(c.Request.Context(), c.Param("role")); err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (rc *RoleController) ListRoles(c *gin.Context) {
+	roles, permissions, err := rc.Service.ListRoles(c.Request.Context())
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
@@ -37,26 +61,17 @@ func (rc *RoleController) ListRoles(c *gin.Context) {
 }
 
 func (rc *RoleController) UpdateRolePermissions(c *gin.Context) {
-	roleName := c.Param("role")
-	if !models.IsValidRole(roleName) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid role"})
-		return
-	}
-
 	var req updateRolePermissionsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "permissions array is required"})
 		return
 	}
 
-	if err := models.SetRolePermissions(c.Request.Context(), rc.DB, roleName, req.Permissions); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update role permissions"})
-		return
-	}
-
-	perms, err := models.GetRolePermissions(c.Request.Context(), rc.DB, roleName)
+	roleName := c.Param("role")
+	perms, err := rc.Service.UpdateRolePermissions(c.Request.Context(), roleName, req.Permissions)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch updated permissions"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 

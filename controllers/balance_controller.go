@@ -2,20 +2,18 @@ package controllers
 
 import (
 	"context"
-	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 
 	"backend/middleware"
 	"backend/models"
+	"backend/services"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 type BalanceController struct {
-	DB *gorm.DB
+	Service *services.BalanceService
 }
 
 type adjustBalanceRequest struct {
@@ -25,9 +23,11 @@ type adjustBalanceRequest struct {
 }
 
 type moveRequest struct {
-	Amount float64 `json:"amount" binding:"required,gt=0"`
-	Method string  `json:"method"`
-	Note   string  `json:"note"`
+	Amount    float64 `json:"amount" binding:"required,gt=0"`
+	Method    string  `json:"method"`
+	MFSType   string  `json:"mfs_type"`
+	Note      string  `json:"note"`
+	MFSNumber string  `json:"mfs_number"`
 }
 
 type creditLimitRequest struct {
@@ -48,18 +48,7 @@ func parseID(c *gin.Context) (int64, bool) {
 	return id, true
 }
 
-// canReviewOthers reports whether the actor may act on accounts other than their own.
-func canReviewOthers(c *gin.Context) bool {
-	perms := middleware.CurrentPermissions(c)
-	return slices.Contains(perms, "transactions:approve") || slices.Contains(perms, "balance:manage")
-}
-
-// -------------------------------------------------------------------------
-// Instant admin adjustment
-// -------------------------------------------------------------------------
-
 func (bc *BalanceController) AdjustBalance(c *gin.Context) {
-	actor := middleware.CurrentUser(c)
 	targetID, ok := parseID(c)
 	if !ok {
 		return
@@ -69,39 +58,23 @@ func (bc *BalanceController) AdjustBalance(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "amount (> 0) and direction are required"})
 		return
 	}
-	delta := req.Amount
-	if req.Direction == "withdraw" {
-		delta = -req.Amount
-	} else if req.Direction != "add" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "direction must be 'add' or 'withdraw'"})
-		return
-	}
-	user, txn, err := models.AdjustBalance(c.Request.Context(), bc.DB, targetID, delta, req.Note, actor.ID)
+	user, txn, err := bc.Service.AdjustBalance(c.Request.Context(), middleware.CurrentUser(c), targetID, req.Direction, req.Amount, req.Note)
 	bc.respond(c, user, txn, err)
 }
 
-// -------------------------------------------------------------------------
-// Deposit / withdrawal requests (user-initiated; admin can act on anyone)
-// -------------------------------------------------------------------------
-
 func (bc *BalanceController) RequestDeposit(c *gin.Context) {
-	bc.createMove(c, models.CreateDeposit)
+	bc.createMove(c, bc.Service.RequestDeposit)
 }
 
 func (bc *BalanceController) RequestWithdrawal(c *gin.Context) {
-	bc.createMove(c, models.CreateWithdrawal)
+	bc.createMove(c, bc.Service.RequestWithdrawal)
 }
 
-type moveFn func(ctx context.Context, db *gorm.DB, userID int64, amount float64, method, note string, requestedBy int64, idemKey string) (*models.User, *models.TransactionView, error)
+type serviceMoveFn func(ctx context.Context, actor *models.User, perms []string, input services.MoveRequestInput) (*models.User, *models.TransactionView, error)
 
-func (bc *BalanceController) createMove(c *gin.Context, fn moveFn) {
-	actor := middleware.CurrentUser(c)
+func (bc *BalanceController) createMove(c *gin.Context, fn serviceMoveFn) {
 	targetID, ok := parseID(c)
 	if !ok {
-		return
-	}
-	if targetID != actor.ID && !canReviewOthers(c) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "you can only request for your own account"})
 		return
 	}
 	var req moveRequest
@@ -109,52 +82,48 @@ func (bc *BalanceController) createMove(c *gin.Context, fn moveFn) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "amount (> 0) is required"})
 		return
 	}
-	idem := c.GetHeader("Idempotency-Key")
-	user, txn, err := fn(c.Request.Context(), bc.DB, targetID, req.Amount, req.Method, req.Note, actor.ID, idem)
+	user, txn, err := fn(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), services.MoveRequestInput{
+		TargetID:       targetID,
+		Amount:         req.Amount,
+		Method:         req.Method,
+		MFSType:        req.MFSType,
+		Note:           req.Note,
+		MFSNumber:      req.MFSNumber,
+		IdempotencyKey: c.GetHeader("Idempotency-Key"),
+	})
 	bc.respond(c, user, txn, err)
 }
 
-// -------------------------------------------------------------------------
-// Review actions
-// -------------------------------------------------------------------------
-
 func (bc *BalanceController) Approve(c *gin.Context) {
-	actor := middleware.CurrentUser(c)
 	id, ok := parseID(c)
 	if !ok {
 		return
 	}
-	user, txn, err := models.ApproveTransaction(c.Request.Context(), bc.DB, id, actor.ID)
+	user, txn, err := bc.Service.ApproveTransaction(c.Request.Context(), middleware.CurrentUser(c), id)
 	bc.respond(c, user, txn, err)
 }
 
 func (bc *BalanceController) Reject(c *gin.Context) {
-	actor := middleware.CurrentUser(c)
 	id, ok := parseID(c)
 	if !ok {
 		return
 	}
 	var req reviewRequest
 	_ = c.ShouldBindJSON(&req)
-	user, txn, err := models.RejectTransaction(c.Request.Context(), bc.DB, id, actor.ID, req.Reason)
+	user, txn, err := bc.Service.RejectTransaction(c.Request.Context(), middleware.CurrentUser(c), id, req.Reason)
 	bc.respond(c, user, txn, err)
 }
 
 func (bc *BalanceController) Reverse(c *gin.Context) {
-	actor := middleware.CurrentUser(c)
 	id, ok := parseID(c)
 	if !ok {
 		return
 	}
 	var req reviewRequest
 	_ = c.ShouldBindJSON(&req)
-	user, txn, err := models.ReverseTransaction(c.Request.Context(), bc.DB, id, actor.ID, req.Note)
+	user, txn, err := bc.Service.ReverseTransaction(c.Request.Context(), middleware.CurrentUser(c), id, req.Note)
 	bc.respond(c, user, txn, err)
 }
-
-// -------------------------------------------------------------------------
-// Credit limit + listings
-// -------------------------------------------------------------------------
 
 func (bc *BalanceController) SetCreditLimit(c *gin.Context) {
 	targetID, ok := parseID(c)
@@ -166,13 +135,10 @@ func (bc *BalanceController) SetCreditLimit(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "credit_limit is required"})
 		return
 	}
-	user, err := models.SetCreditLimit(c.Request.Context(), bc.DB, targetID, req.CreditLimit)
+	user, err := bc.Service.SetCreditLimit(c.Request.Context(), targetID, req.CreditLimit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update credit limit"})
-		return
-	}
-	if user == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"user": user})
@@ -183,9 +149,10 @@ func (bc *BalanceController) ListUserTransactions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	txns, err := models.ListTransactions(c.Request.Context(), bc.DB, models.TxnFilter{UserID: &targetID, Limit: 200})
+	txns, err := bc.Service.ListUserTransactions(c.Request.Context(), targetID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load transactions"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"transactions": txns})
@@ -203,30 +170,20 @@ func (bc *BalanceController) ListTransactions(c *gin.Context) {
 			f.UserID = &n
 		}
 	}
-	txns, err := models.ListTransactions(c.Request.Context(), bc.DB, f)
+	txns, err := bc.Service.ListTransactions(c.Request.Context(), f)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load transactions"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"transactions": txns})
 }
 
-// respond maps model results/errors to HTTP responses.
 func (bc *BalanceController) respond(c *gin.Context, user *models.User, txn *models.TransactionView, err error) {
-	switch {
-	case errors.Is(err, models.ErrOverCreditLimit):
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "amount exceeds available balance and credit limit"})
-	case errors.Is(err, models.ErrNotPending):
-		c.JSON(http.StatusConflict, gin.H{"error": "transaction is no longer pending"})
-	case errors.Is(err, models.ErrNotReversible):
-		c.JSON(http.StatusConflict, gin.H{"error": "only completed deposits, withdrawals or adjustments can be reversed"})
-	case errors.Is(err, models.ErrTxnNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": "transaction not found"})
-	case err != nil:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "operation failed"})
-	case user == nil:
-		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
-	default:
-		c.JSON(http.StatusOK, gin.H{"user": user, "transaction": txn})
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
 	}
+	c.JSON(http.StatusOK, gin.H{"user": user, "transaction": txn})
 }

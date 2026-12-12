@@ -8,6 +8,7 @@ import (
 	"backend/config"
 	"backend/controllers"
 	"backend/middleware"
+	"backend/services"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -39,10 +40,19 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		})
 	})
 
-	authCtrl := &controllers.AuthController{Cfg: cfg, DB: db}
-	userCtrl := &controllers.UserController{DB: db}
-	roleCtrl := &controllers.RoleController{DB: db}
-	balanceCtrl := &controllers.BalanceController{DB: db}
+	authSvc := &services.AuthService{Cfg: cfg, DB: db}
+	userSvc := &services.UserService{DB: db}
+	roleSvc := &services.RoleService{DB: db}
+	balanceSvc := &services.BalanceService{DB: db}
+	mfsSvc := &services.MFSService{DB: db}
+	chargeSvc := &services.ChargeService{DB: db}
+
+	authCtrl := &controllers.AuthController{Service: authSvc}
+	userCtrl := &controllers.UserController{Service: userSvc}
+	roleCtrl := &controllers.RoleController{Service: roleSvc}
+	balanceCtrl := &controllers.BalanceController{Service: balanceSvc}
+	mfsCtrl := &controllers.MFSController{Service: mfsSvc}
+	chargeCtrl := &controllers.ChargeController{Service: chargeSvc}
 
 	api := router.Group("/api")
 	{
@@ -79,8 +89,35 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.GET("/users/:id/transactions", middleware.RequireAnyPermission("transactions:read", "balance:manage"), balanceCtrl.ListUserTransactions)
 			protected.GET("/transactions", middleware.RequireAnyPermission("transactions:read"), balanceCtrl.ListTransactions)
 
+			// MFS cash points (agent/partner mobile-money numbers) & provider settings
+			protected.GET("/mfs/providers", mfsCtrl.ListProviders)
+			protected.PUT("/mfs/providers/:code", middleware.RequireAnyPermission("roles:manage", "balance:manage"), mfsCtrl.UpsertProvider)
+			protected.GET("/mfs", middleware.RequireAnyPermission("users:read", "agents:read", "transactions:read"), mfsCtrl.ListAll)
+			protected.GET("/users/:id/mfs", mfsCtrl.List)
+			protected.POST("/users/:id/mfs", mfsCtrl.Add)
+			protected.GET("/mfs/lookup", middleware.RequireAnyPermission("transactions:create", "transactions:read"), mfsCtrl.Lookup)
+			protected.PATCH("/mfs/:id", mfsCtrl.Toggle)
+			protected.DELETE("/mfs/:id", mfsCtrl.Delete)
+
 			protected.GET("/roles", middleware.RequireAnyPermission("roles:read"), roleCtrl.ListRoles)
+			protected.POST("/roles", middleware.RequireAnyPermission("roles:manage"), roleCtrl.CreateRole)
+			protected.DELETE("/roles/:role", middleware.RequireAnyPermission("roles:manage"), roleCtrl.DeleteRole)
 			protected.PUT("/roles/:role/permissions", middleware.RequireAnyPermission("roles:manage"), roleCtrl.UpdateRolePermissions)
+
+			// Charges, commissions & admin profit
+			protected.GET("/charges/defaults", middleware.RequireAnyPermission("roles:read", "balance:manage"), chargeCtrl.ListDefaults)
+			protected.PUT("/charges/defaults/:role", middleware.RequireAnyPermission("roles:manage", "balance:manage"), chargeCtrl.UpdateRoleDefaults)
+			protected.GET("/charges/mfs-defaults", middleware.RequireAnyPermission("roles:read", "balance:manage"), chargeCtrl.ListRoleMFSDefaults)
+			protected.PUT("/charges/mfs-defaults", middleware.RequireAnyPermission("roles:manage", "balance:manage"), chargeCtrl.UpsertRoleMFSDefault)
+			protected.DELETE("/charges/mfs-defaults", middleware.RequireAnyPermission("roles:manage", "balance:manage"), chargeCtrl.DeleteRoleMFSDefault)
+			protected.PUT("/users/:id/charges", middleware.RequireAnyPermission("balance:manage", "users:update"), chargeCtrl.UpdateUserCharges)
+			protected.GET("/users/:id/mfs-charges", middleware.RequireAnyPermission("users:read", "agents:read", "balance:manage"), chargeCtrl.ListUserMFSCharges)
+			protected.PUT("/users/:id/mfs-charges", middleware.RequireAnyPermission("balance:manage", "users:update", "agents:read"), chargeCtrl.UpsertUserMFSCharge)
+			protected.DELETE("/users/:id/mfs-charges", middleware.RequireAnyPermission("balance:manage", "users:update", "agents:read"), chargeCtrl.DeleteUserMFSCharge)
+			protected.GET("/partners/:id/agent-mfs-charges", middleware.RequireAnyPermission("users:read", "agents:read", "balance:manage", "roles:manage"), chargeCtrl.ListPartnerAgentMFSCharges)
+			protected.PUT("/partners/:id/agent-mfs-charges", middleware.RequireAnyPermission("roles:manage", "balance:manage", "users:update", "agents:read"), chargeCtrl.UpsertPartnerAgentMFSCharge)
+			protected.DELETE("/partners/:id/agent-mfs-charges", middleware.RequireAnyPermission("roles:manage", "balance:manage", "users:update", "agents:read"), chargeCtrl.DeletePartnerAgentMFSCharge)
+			protected.GET("/charges/profit", middleware.RequireAnyPermission("balance:manage", "transactions:read"), chargeCtrl.ProfitSummary)
 		}
 	}
 

@@ -2,8 +2,20 @@ package models
 
 import (
 	"context"
+	"errors"
+	"regexp"
+	"strings"
 
 	"gorm.io/gorm"
+)
+
+var (
+	ErrRoleExists   = errors.New("role already exists")
+	ErrRoleNotFound = errors.New("role not found")
+	ErrInvalidRole  = errors.New("invalid role name")
+	ErrSystemRole   = errors.New("system role cannot be deleted")
+	ErrRoleInUse    = errors.New("role is assigned to existing users")
+	roleNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,30}$`)
 )
 
 // Role is the GORM model for the roles table.
@@ -72,6 +84,72 @@ func ListRolesWithPermissions(ctx context.Context, db *gorm.DB) ([]RoleWithPermi
 		out = append(out, RoleWithPermissions{Name: r.Name, Description: r.Description, Permissions: perms})
 	}
 	return out, nil
+}
+
+// RoleExists reports whether a role name exists in the roles table.
+func RoleExists(ctx context.Context, db *gorm.DB, roleName string) (bool, error) {
+	var count int64
+	if err := db.WithContext(ctx).Model(&Role{}).Where("name = ?", roleName).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// CreateRole inserts a new custom role and optionally seeds its permissions.
+func CreateRole(ctx context.Context, db *gorm.DB, name, description string, permissions []string) (*RoleWithPermissions, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if !roleNamePattern.MatchString(name) {
+		return nil, ErrInvalidRole
+	}
+	exists, err := RoleExists(ctx, db, name)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, ErrRoleExists
+	}
+	role := Role{Name: name, Description: strings.TrimSpace(description)}
+	if err := db.WithContext(ctx).Create(&role).Error; err != nil {
+		return nil, err
+	}
+	if len(permissions) > 0 {
+		if err := SetRolePermissions(ctx, db, name, permissions); err != nil {
+			return nil, err
+		}
+	}
+	perms, err := GetRolePermissions(ctx, db, name)
+	if err != nil {
+		return nil, err
+	}
+	return &RoleWithPermissions{Name: role.Name, Description: role.Description, Permissions: perms}, nil
+}
+
+// DeleteRole removes a custom role if it is not a core role and has no assigned users.
+func DeleteRole(ctx context.Context, db *gorm.DB, name string) error {
+	switch name {
+	case RoleAdmin, RoleMerchant, RolePartner, RoleAgent:
+		return ErrSystemRole
+	}
+	exists, err := RoleExists(ctx, db, name)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrRoleNotFound
+	}
+	var userCount int64
+	if err := db.WithContext(ctx).Model(&User{}).Where("role = ?", name).Count(&userCount).Error; err != nil {
+		return err
+	}
+	if userCount > 0 {
+		return ErrRoleInUse
+	}
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("role_name = ?", name).Delete(&RolePermission{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("name = ?", name).Delete(&Role{}).Error
+	})
 }
 
 // SetRolePermissions replaces a role's permission set atomically.

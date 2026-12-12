@@ -4,18 +4,14 @@ import (
 	"net/http"
 	"strconv"
 
-	"backend/config"
 	"backend/middleware"
-	"backend/models"
-	"backend/utils"
+	"backend/services"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 type AuthController struct {
-	Cfg *config.Config
-	DB  *gorm.DB
+	Service *services.AuthService
 }
 
 type loginRequest struct {
@@ -30,37 +26,14 @@ func (ac *AuthController) Login(c *gin.Context) {
 		return
 	}
 
-	user, err := models.FindUserByEmail(c.Request.Context(), ac.DB, req.Email)
+	session, err := ac.Service.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
-		return
-	}
-	if user == nil || !utils.CheckPassword(user.PasswordHash, req.Password) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid email or password"})
-		return
-	}
-	if !user.IsActive {
-		c.JSON(http.StatusForbidden, gin.H{"error": "account is inactive"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
-	perms, err := models.GetRolePermissions(c.Request.Context(), ac.DB, user.Role)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load permissions"})
-		return
-	}
-
-	token, err := utils.GenerateToken(ac.Cfg.JWTSecret, user.ID, user.Email, user.Role)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"token":       token,
-		"user":        user,
-		"permissions": perms,
-	})
+	c.JSON(http.StatusOK, session)
 }
 
 func (ac *AuthController) Me(c *gin.Context) {
@@ -76,47 +49,18 @@ func (ac *AuthController) Me(c *gin.Context) {
 // Impersonate lets an admin obtain a session token for another user, so they
 // can enter any panel directly from the admin console ("Login as").
 func (ac *AuthController) Impersonate(c *gin.Context) {
-	actor := middleware.CurrentUser(c)
-	if actor == nil || actor.Role != models.RoleAdmin {
-		c.JSON(http.StatusForbidden, gin.H{"error": "only admins can sign in as another user"})
-		return
-	}
-
 	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
 		return
 	}
 
-	target, err := models.FindUserByID(c.Request.Context(), ac.DB, targetID)
+	session, err := ac.Service.Impersonate(c.Request.Context(), middleware.CurrentUser(c), targetID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
-		return
-	}
-	if target == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
-		return
-	}
-	if !target.IsActive {
-		c.JSON(http.StatusForbidden, gin.H{"error": "account is inactive"})
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
-	perms, err := models.GetRolePermissions(c.Request.Context(), ac.DB, target.Role)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load permissions"})
-		return
-	}
-
-	token, err := utils.GenerateToken(ac.Cfg.JWTSecret, target.ID, target.Email, target.Role)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"token":       token,
-		"user":        target,
-		"permissions": perms,
-	})
+	c.JSON(http.StatusOK, session)
 }

@@ -53,6 +53,11 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		&models.User{},
 		&models.RolePermission{},
 		&models.BalanceTransaction{},
+		&models.MFSAccount{},
+		&models.MFSProviderSetting{},
+		&models.RoleCharge{},
+		&models.RoleMFSCharge{},
+		&models.UserMFSCharge{},
 	); err != nil {
 		return fmt.Errorf("auto migrate: %w", err)
 	}
@@ -60,6 +65,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 	// --- Roles ---
 	roles := []models.Role{
 		{Name: "admin", Description: "Full system administration and RBAC management"},
+		{Name: "accountant", Description: "Finance & ledger operator with transaction and reporting access"},
 		{Name: "merchant", Description: "Merchant account with settlement and transaction visibility"},
 		{Name: "partner", Description: "Partner account that can manage multiple assigned agents"},
 		{Name: "agent", Description: "Agent account operating under a parent partner"},
@@ -96,6 +102,10 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		{RoleName: "merchant", PermissionName: "transactions:create"},
 		{RoleName: "partner", PermissionName: "transactions:create"},
 		{RoleName: "agent", PermissionName: "transactions:create"},
+		{RoleName: "accountant", PermissionName: "dashboard:view"},
+		{RoleName: "accountant", PermissionName: "users:read"},
+		{RoleName: "accountant", PermissionName: "merchants:read"},
+		{RoleName: "accountant", PermissionName: "transactions:read"},
 	}
 	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&ensure).Error; err != nil {
 		return fmt.Errorf("ensure role permissions: %w", err)
@@ -127,6 +137,27 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
 			return fmt.Errorf("seed default role permissions: %w", err)
 		}
+	}
+
+	// --- Default MFS providers ---
+	defaultProviders := []models.MFSProviderSetting{
+		{Code: "bkash", Name: "bKash", IsActive: true},
+		{Code: "nagad", Name: "Nagad", IsActive: true},
+		{Code: "rocket", Name: "Rocket", IsActive: true},
+	}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultProviders).Error; err != nil {
+		return fmt.Errorf("seed mfs providers: %w", err)
+	}
+
+	// --- Default role charges & commissions ---
+	defaultCharges := []models.RoleCharge{
+		{RoleName: "merchant", DepositChargePct: 0, WithdrawChargePct: 0, DepositCommissionPct: 0, WithdrawCommissionPct: 0},
+		{RoleName: "partner", DepositChargePct: 0, WithdrawChargePct: 0, DepositCommissionPct: 0, WithdrawCommissionPct: 0},
+		{RoleName: "agent", DepositChargePct: 0, WithdrawChargePct: 0, DepositCommissionPct: 0, WithdrawCommissionPct: 0},
+		{RoleName: "admin", DepositChargePct: 0, WithdrawChargePct: 0, DepositCommissionPct: 0, WithdrawCommissionPct: 0},
+	}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultCharges).Error; err != nil {
+		return fmt.Errorf("seed role charges: %w", err)
 	}
 
 	// --- Default accounts (fresh databases only) ---
