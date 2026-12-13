@@ -1325,6 +1325,7 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 		Method    string  `json:"method" binding:"required"`
 		MFSType   string  `json:"mfs_type"`
 		MFSNumber string  `json:"mfs_number" binding:"required"`
+		Reference string  `json:"reference"`
 		Note      string  `json:"note"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -1350,14 +1351,27 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 		return
 	}
 
+	customRef := strings.TrimSpace(req.Reference)
+	ctx := c.Request.Context()
+	token := models.NewPaymentToken()
+
 	if keyMode == "sandbox" {
+		if customRef != "" {
+			var existing int64
+			if err := pc.DB.WithContext(ctx).Model(&models.SandboxPaymentSession{}).Where("reference = ?", customRef).Count(&existing).Error; err == nil && existing > 0 {
+				c.JSON(http.StatusConflict, gin.H{"ok": false, "error": "reference number already exists, must be unique"})
+				return
+			}
+		}
 		now := time.Now().UTC()
-		token := models.NewPaymentToken()
-		ref := "WDL-SANDBOX-" + strings.ToUpper(strings.TrimPrefix(token, "pay_"))
+		ref := customRef
+		if ref == "" {
+			ref = "WDL-SANDBOX-" + strings.ToUpper(strings.TrimPrefix(token, "pay_"))
+		}
 		newSandboxBal := u.SandboxBalance
 		if u.SandboxBalance >= req.Amount {
 			newSandboxBal = u.SandboxBalance - req.Amount
-			_ = pc.DB.WithContext(c.Request.Context()).Model(&models.User{}).
+			_ = pc.DB.WithContext(ctx).Model(&models.User{}).
 				Where("id = ?", u.ID).
 				Update("sandbox_balance", newSandboxBal).Error
 		}
@@ -1378,7 +1392,7 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		}
-		if err := pc.DB.WithContext(c.Request.Context()).Create(&sbx).Error; err != nil {
+		if err := pc.DB.WithContext(ctx).Create(&sbx).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "failed to record sandbox withdrawal"})
 			return
 		}
@@ -1387,31 +1401,38 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 			"test_mode": true,
 			"balance":   newSandboxBal,
 			"transaction": gin.H{
-				"id":            sbx.ID,
-				"token":         sbx.Token,
-				"reference":     ref,
-				"kind":          "withdrawal",
-				"status":        "completed",
-				"amount":        req.Amount,
-				"charge_amount": 0,
-				"method":        method,
-				"mfs_type":      mfsType,
-				"mfs_number":    sbx.MFSNumber,
-				"note":          sbx.Note,
-				"review_note":   "Sandbox payout — simulated, no real funds moved",
-				"created_at":    now,
-				"settled_at":    now,
+				"id":          sbx.ID,
+				"token":       sbx.Token,
+				"reference":   ref,
+				"kind":        "withdrawal",
+				"status":      "completed",
+				"amount":      req.Amount,
+				"method":      method,
+				"mfs_type":    mfsType,
+				"mfs_number":  sbx.MFSNumber,
+				"note":        sbx.Note,
+				"review_note": "Sandbox payout — simulated, no real funds moved",
+				"created_at":  now,
+				"settled_at":  now,
 			},
 		})
 		return
+	}
+
+	if customRef != "" {
+		var existing int64
+		if err := pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).Where("reference = ?", customRef).Count(&existing).Error; err == nil && existing > 0 {
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": "reference number already exists, must be unique"})
+			return
+		}
 	}
 
 	svc := pc.Balance
 	if svc == nil {
 		svc = &services.BalanceService{DB: pc.DB, Hub: pc.Hub}
 	}
-	perms, _ := models.GetRolePermissions(c.Request.Context(), pc.DB, u.Role)
-	updatedUser, txn, err := svc.RequestWithdrawal(c.Request.Context(), u, perms, services.MoveRequestInput{
+	perms, _ := models.GetRolePermissions(ctx, pc.DB, u.Role)
+	updatedUser, txn, err := svc.RequestWithdrawal(ctx, u, perms, services.MoveRequestInput{
 		TargetID:  u.ID,
 		Amount:    req.Amount,
 		Method:    method,
@@ -1424,12 +1445,29 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 		c.JSON(status, gin.H{"ok": false, "error": msg})
 		return
 	}
+	if customRef != "" && txn != nil && txn.ID > 0 {
+		if uerr := pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).Where("id = ?", txn.ID).Update("reference", customRef).Error; uerr == nil {
+			txn.Reference = customRef
+		}
+	}
 	if pc.Hub != nil {
 		pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
 	}
 	resp := gin.H{
-		"ok":          true,
-		"transaction": txn,
+		"ok": true,
+		"transaction": gin.H{
+			"id":         txn.ID,
+			"token":      token,
+			"reference":  txn.Reference,
+			"kind":       txn.Kind,
+			"status":     txn.Status,
+			"amount":     txn.Amount,
+			"method":     txn.Method,
+			"mfs_type":   txn.MFSType,
+			"mfs_number": txn.MFSNumber,
+			"note":       txn.Note,
+			"created_at": txn.CreatedAt,
+		},
 	}
 	if updatedUser != nil {
 		resp["balance"] = updatedUser.Balance
