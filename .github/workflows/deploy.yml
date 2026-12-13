@@ -1,0 +1,57 @@
+name: Deploy Go Backend
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Linux binary
+        run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/backend-linux .
+
+      - name: Deploy to VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
+            echo "Missing VPS_HOST, VPS_USER, or VPS_SSH_KEY repository secrets."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+          REMOTE_DIR="/var/www/fastuser/data/new-gateway/backend"
+          scp -i ~/.ssh/id_deploy /tmp/backend-linux "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/backend.new"
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
+            "chmod +x ${REMOTE_DIR}/backend.new && mv -f ${REMOTE_DIR}/backend.new ${REMOTE_DIR}/backend && sudo systemctl restart new-gateway-backend"
+
+          rm -f ~/.ssh/id_deploy /tmp/backend-linux
+
+      - name: Health check
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          sleep 2
+          curl -fsS "http://${VPS_HOST}:8081/health"
+          echo ""
