@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -27,12 +28,13 @@ const (
 //	  │                  │  └───reject───► failed
 //	  └──delete          └───cancel───► cancelled
 const (
-	StatusDraft     = "draft"
-	StatusPending   = "pending"
-	StatusCompleted = "completed"
-	StatusFailed    = "failed"
-	StatusCancelled = "cancelled"
-	StatusReversed  = "reversed"
+	StatusDraft      = "draft"
+	StatusPending    = "pending"
+	StatusProcessing = "processing"
+	StatusCompleted  = "completed"
+	StatusFailed     = "failed"
+	StatusCancelled  = "cancelled"
+	StatusReversed   = "reversed"
 )
 
 // Money semantics for an account:
@@ -152,6 +154,7 @@ type TransactionView struct {
 	MFSNumber        string     `gorm:"column:mfs_number" json:"mfs_number,omitempty"`
 	MFSProvider      string     `gorm:"column:mfs_provider" json:"mfs_provider,omitempty"`
 	MFSType          string     `gorm:"column:mfs_type" json:"mfs_type,omitempty"`
+	TrxID            string     `gorm:"column:trx_id" json:"trx_id,omitempty"`
 	CreatedAt        time.Time  `gorm:"column:created_at" json:"created_at"`
 }
 
@@ -172,6 +175,7 @@ const viewSelect = `
 	t.submitted_at, t.reviewed_at, t.settled_at,
 	t.counterparty_id, cp.name AS counterparty_name, cp.role AS counterparty_role,
 	t.mfs_number, t.mfs_provider, t.mfs_type,
+	COALESCE((SELECT ps.trx_id FROM payment_sessions ps WHERE ps.transaction_id = t.id ORDER BY ps.id DESC LIMIT 1), '') AS trx_id,
 	t.created_at`
 
 func viewQuery(ctx context.Context, db *gorm.DB) *gorm.DB {
@@ -640,7 +644,11 @@ func createMove(ctx context.Context, db *gorm.DB, in MoveInput, isDeposit bool) 
 			return err
 		}
 		applySpec(bt, spec)
-		bt.Status = StatusPending
+		if shouldRouteViaAggregator(ctx, tx, bt.MFSProvider) {
+			bt.Status = StatusProcessing
+		} else {
+			bt.Status = StatusPending
+		}
 		bt.SubmittedAt = ptr(time.Now())
 
 		if !isDeposit {
@@ -655,6 +663,35 @@ func createMove(ctx context.Context, db *gorm.DB, in MoveInput, isDeposit bool) 
 		return nil
 	})
 	return finish(ctx, db, in.UserID, txnID, missing, err)
+}
+
+// shouldRouteViaAggregator reports whether gateway forwarding is enabled and an
+// active upstream aggregator supports the requested MFS channel.
+func shouldRouteViaAggregator(ctx context.Context, tx *gorm.DB, provider string) bool {
+	routingRaw, err := GetPlatformSetting(ctx, tx, "gateway_routing", `{"autoForward":true}`)
+	if err == nil && routingRaw != "" {
+		var r struct {
+			AutoForward bool `json:"autoForward"`
+		}
+		if json.Unmarshal([]byte(routingRaw), &r) == nil && !r.AutoForward {
+			return false
+		}
+	}
+	var aggs []Aggregator
+	if err := tx.WithContext(ctx).Where("active = ?", true).Find(&aggs).Error; err != nil || len(aggs) == 0 {
+		return false
+	}
+	if provider == "" {
+		return true
+	}
+	for _, a := range aggs {
+		for _, ch := range a.Channels {
+			if strings.EqualFold(ch, provider) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // applySpec copies resolved routing and charge figures onto a row.
@@ -788,8 +825,12 @@ func SubmitDraft(ctx context.Context, db *gorm.DB, txnID, actorID int64) (*User,
 				return err
 			}
 		}
+		nextStatus := StatusPending
+		if shouldRouteViaAggregator(ctx, tx, bt.MFSProvider) {
+			nextStatus = StatusProcessing
+		}
 		return tx.Model(&BalanceTransaction{}).Where("id = ?", txnID).Updates(map[string]any{
-			"status": StatusPending, "submitted_at": time.Now(),
+			"status": nextStatus, "submitted_at": time.Now(),
 			"counterparty_id": bt.CounterpartyID, "mfs_account_id": bt.MFSAccountID,
 			"mfs_provider": bt.MFSProvider, "mfs_type": bt.MFSType,
 			"charge_amount": bt.ChargeAmount, "commission_amount": bt.CommissionAmount, "admin_profit": bt.AdminProfit,
@@ -823,7 +864,7 @@ func CancelTransaction(ctx context.Context, db *gorm.DB, txnID, actorID int64, r
 		if err != nil {
 			return err
 		}
-		if bt.Status != StatusPending && bt.Status != StatusDraft {
+		if bt.Status != StatusPending && bt.Status != StatusProcessing && bt.Status != StatusDraft {
 			return ErrNotCancellable
 		}
 		userID = bt.UserID
@@ -835,7 +876,7 @@ func CancelTransaction(ctx context.Context, db *gorm.DB, txnID, actorID int64, r
 			return ErrTxnNotFound
 		}
 		newBalance, newHeld := round2(u.Balance), round2(u.Held)
-		if bt.Status == StatusPending && bt.Kind == TxnWithdrawal {
+		if (bt.Status == StatusPending || bt.Status == StatusProcessing) && bt.Kind == TxnWithdrawal {
 			if newBalance, newHeld, err = releaseHold(tx, u, bt); err != nil {
 				return err
 			}
@@ -863,7 +904,7 @@ func ApproveTransaction(ctx context.Context, db *gorm.DB, txnID, reviewerID int6
 		if err != nil {
 			return err
 		}
-		if bt.Status != StatusPending {
+		if bt.Status != StatusPending && bt.Status != StatusProcessing {
 			return ErrNotPending
 		}
 		userID = bt.UserID
@@ -931,7 +972,7 @@ func RejectTransaction(ctx context.Context, db *gorm.DB, txnID, reviewerID int64
 		if err != nil {
 			return err
 		}
-		if bt.Status != StatusPending {
+		if bt.Status != StatusPending && bt.Status != StatusProcessing {
 			return ErrNotPending
 		}
 		userID = bt.UserID

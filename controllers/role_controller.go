@@ -22,6 +22,11 @@ type createRoleRequest struct {
 	Permissions []string `json:"permissions"`
 }
 
+type updateRoleRequest struct {
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+}
+
 func (rc *RoleController) CreateRole(c *gin.Context) {
 	var req createRoleRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -35,6 +40,21 @@ func (rc *RoleController) CreateRole(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"role": role})
+}
+
+func (rc *RoleController) UpdateRole(c *gin.Context) {
+	var req updateRoleRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	role, err := rc.Service.UpdateRole(c.Request.Context(), c.Param("role"), req.Name, req.Description)
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"role": role})
 }
 
 func (rc *RoleController) DeleteRole(c *gin.Context) {

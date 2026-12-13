@@ -2,7 +2,12 @@ package services
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
+	"math/big"
 	"net/http"
+	"strings"
+	"time"
 
 	"backend/config"
 	"backend/models"
@@ -20,6 +25,96 @@ type AuthSession struct {
 	Token       string       `json:"token"`
 	User        *models.User `json:"user"`
 	Permissions []string     `json:"permissions"`
+}
+
+type RegisterInput struct {
+	Name        string
+	Email       string
+	Password    string
+	Role        string
+	PartnerID   *int64
+	KYCPhone    string
+	KYCNID      string
+	KYCBusiness string
+	KYCPhoto    string
+	KYCDocument string
+}
+
+func (s *AuthService) Register(ctx context.Context, input RegisterInput) (*AuthSession, error) {
+	role := strings.ToLower(strings.TrimSpace(input.Role))
+	if role != models.RoleMerchant && role != models.RolePartner && role != models.RoleAgent {
+		return nil, NewError(http.StatusBadRequest, "role must be merchant, partner, or agent")
+	}
+	if strings.TrimSpace(input.KYCPhone) == "" || strings.TrimSpace(input.KYCNID) == "" {
+		return nil, NewError(http.StatusBadRequest, "phone number and NID/ID number are required for KYC")
+	}
+
+	var partnerID *int64
+	if role == models.RoleAgent && input.PartnerID != nil {
+		p, err := models.FindUserByID(ctx, s.DB, *input.PartnerID)
+		if err != nil {
+			return nil, WrapError(http.StatusInternalServerError, "failed to validate partner", err)
+		}
+		if p == nil || p.Role != models.RolePartner || !p.IsActive {
+			return nil, NewError(http.StatusBadRequest, "selected partner is not valid")
+		}
+		partnerID = input.PartnerID
+	}
+
+	hash, err := utils.HashPassword(input.Password)
+	if err != nil {
+		return nil, WrapError(http.StatusInternalServerError, "failed to hash password", err)
+	}
+
+	u, err := models.CreateSelfRegisteredUser(ctx, s.DB, models.User{
+		Name:         strings.TrimSpace(input.Name),
+		Email:        strings.ToLower(strings.TrimSpace(input.Email)),
+		PasswordHash: hash,
+		Role:         role,
+		PartnerID:    partnerID,
+		KYCPhone:     strings.TrimSpace(input.KYCPhone),
+		KYCNID:       strings.TrimSpace(input.KYCNID),
+		KYCBusiness:  strings.TrimSpace(input.KYCBusiness),
+		KYCPhoto:     strings.TrimSpace(input.KYCPhoto),
+		KYCDocument:  strings.TrimSpace(input.KYCDocument),
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "duplicate key") {
+			return nil, NewError(http.StatusConflict, "email already exists")
+		}
+		return nil, WrapError(http.StatusInternalServerError, "failed to create account", err)
+	}
+
+	return s.buildSession(ctx, u)
+}
+
+func (s *AuthService) SubmitKYC(ctx context.Context, actor *models.User, phone, nid, business, photo, document string) (*models.User, error) {
+	if actor == nil {
+		return nil, NewError(http.StatusUnauthorized, "unauthorized")
+	}
+	if strings.TrimSpace(phone) == "" || strings.TrimSpace(nid) == "" {
+		return nil, NewError(http.StatusBadRequest, "phone number and NID/ID number are required")
+	}
+	now := time.Now()
+	fields := map[string]any{
+		"kyc_phone":        strings.TrimSpace(phone),
+		"kyc_nid":          strings.TrimSpace(nid),
+		"kyc_business":     strings.TrimSpace(business),
+		"kyc_photo":        strings.TrimSpace(photo),
+		"kyc_document":     strings.TrimSpace(document),
+		"kyc_status":       models.KYCPending,
+		"kyc_note":         "",
+		"kyc_submitted_at": &now,
+	}
+	u, err := models.UpdateUserFields(ctx, s.DB, actor.ID, fields)
+	if err != nil {
+		return nil, WrapError(http.StatusInternalServerError, "failed to update KYC", err)
+	}
+	return u, nil
+}
+
+func (s *AuthService) PublicPartners(ctx context.Context) ([]models.User, error) {
+	return models.ListActiveVerifiedPartners(ctx, s.DB)
 }
 
 func (s *AuthService) Login(ctx context.Context, email, password string) (*AuthSession, error) {
@@ -54,6 +149,123 @@ func (s *AuthService) Impersonate(ctx context.Context, actor *models.User, targe
 	}
 
 	return s.buildSession(ctx, target)
+}
+
+func (s *AuthService) UpdateProfile(ctx context.Context, actor *models.User, name, avatarURL, redirectURL *string) (*models.User, error) {
+	if actor == nil {
+		return nil, NewError(http.StatusUnauthorized, "unauthorized")
+	}
+	fields := map[string]any{}
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if len(trimmed) < 2 {
+			return nil, NewError(http.StatusBadRequest, "name must be at least 2 characters")
+		}
+		fields["name"] = trimmed
+	}
+	if avatarURL != nil {
+		fields["avatar_url"] = strings.TrimSpace(*avatarURL)
+	}
+	if redirectURL != nil {
+		fields["redirect_url"] = strings.TrimSpace(*redirectURL)
+	}
+	if len(fields) == 0 {
+		return actor, nil
+	}
+	u, err := models.UpdateUserFields(ctx, s.DB, actor.ID, fields)
+	if err != nil {
+		return nil, WrapError(http.StatusInternalServerError, "failed to update profile", err)
+	}
+	return u, nil
+}
+
+func (s *AuthService) ChangePassword(ctx context.Context, actor *models.User, currentPassword, newPassword string) error {
+	if actor == nil {
+		return NewError(http.StatusUnauthorized, "unauthorized")
+	}
+	if len(newPassword) < 6 {
+		return NewError(http.StatusBadRequest, "new password must be at least 6 characters")
+	}
+	if !utils.CheckPassword(actor.PasswordHash, currentPassword) {
+		return NewError(http.StatusBadRequest, "current password is incorrect")
+	}
+	hash, err := utils.HashPassword(newPassword)
+	if err != nil {
+		return WrapError(http.StatusInternalServerError, "failed to hash password", err)
+	}
+	if _, err := models.UpdateUserFields(ctx, s.DB, actor.ID, map[string]any{
+		"password_hash": hash,
+	}); err != nil {
+		return WrapError(http.StatusInternalServerError, "failed to update password", err)
+	}
+	return nil
+}
+
+func (s *AuthService) ForgotPassword(ctx context.Context, email string) (string, error) {
+	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	if cleanEmail == "" {
+		return "", NewError(http.StatusBadRequest, "email is required")
+	}
+	user, err := models.FindUserByEmail(ctx, s.DB, cleanEmail)
+	if err != nil {
+		return "", WrapError(http.StatusInternalServerError, "database error", err)
+	}
+	if user == nil {
+		return "", NewError(http.StatusNotFound, "no account found with that email")
+	}
+	if !user.IsActive {
+		return "", NewError(http.StatusForbidden, "account is inactive")
+	}
+
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	if err != nil {
+		return "", WrapError(http.StatusInternalServerError, "failed to generate reset code", err)
+	}
+	code := fmt.Sprintf("%06d", n.Int64())
+	tok := models.PasswordResetToken{
+		UserID:    user.ID,
+		Email:     cleanEmail,
+		Code:      code,
+		ExpiresAt: time.Now().Add(15 * time.Minute),
+	}
+	if err := s.DB.WithContext(ctx).Create(&tok).Error; err != nil {
+		return "", WrapError(http.StatusInternalServerError, "failed to store reset code", err)
+	}
+	return code, nil
+}
+
+func (s *AuthService) ResetPassword(ctx context.Context, email, code, newPassword string) error {
+	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	cleanCode := strings.TrimSpace(code)
+	if cleanEmail == "" || cleanCode == "" {
+		return NewError(http.StatusBadRequest, "email and reset code are required")
+	}
+	if len(newPassword) < 6 {
+		return NewError(http.StatusBadRequest, "new password must be at least 6 characters")
+	}
+
+	var tok models.PasswordResetToken
+	err := s.DB.WithContext(ctx).
+		Where("email = ? AND code = ? AND used_at IS NULL AND expires_at > ?", cleanEmail, cleanCode, time.Now()).
+		Order("id DESC").
+		First(&tok).Error
+	if err != nil {
+		return NewError(http.StatusBadRequest, "invalid or expired reset code")
+	}
+
+	hash, err := utils.HashPassword(newPassword)
+	if err != nil {
+		return WrapError(http.StatusInternalServerError, "failed to hash password", err)
+	}
+	if _, err := models.UpdateUserFields(ctx, s.DB, tok.UserID, map[string]any{
+		"password_hash": hash,
+	}); err != nil {
+		return WrapError(http.StatusInternalServerError, "failed to update password", err)
+	}
+
+	now := time.Now()
+	s.DB.WithContext(ctx).Model(&tok).Update("used_at", &now)
+	return nil
 }
 
 func (s *AuthService) buildSession(ctx context.Context, user *models.User) (*AuthSession, error) {

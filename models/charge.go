@@ -296,9 +296,9 @@ func PartnerAgentRoleKey(partnerID int64) string {
 // ResolveEffectiveRates resolves charge/commission rates for a user + (provider, mfs_type):
 // 1. User-specific (provider, mfs_type) override
 // 2. Partner-level agent default (when user is an agent under a partner)
-// 3. Role-level (provider, mfs_type) default
-// 4. Global "default" (provider, mfs_type) fallback
-// 5. User's flat default rates
+// 3. Role-level (provider, mfs_type) rule
+// 4. Default MFS + Type ("default") rule
+// Returns zero rates if no rule exists at any level.
 func ResolveEffectiveRates(ctx context.Context, db *gorm.DB, u User, provider, mfsType string) (ChargeRates, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	mfsType = strings.ToLower(strings.TrimSpace(mfsType))
@@ -354,27 +354,22 @@ func ResolveEffectiveRates(ctx context.Context, db *gorm.DB, u User, provider, m
 			return ChargeRates{}, err
 		}
 
-		// Global MFS + Type default fallback ("default" role_name)
-		var gmc RoleMFSCharge
+		// Default MFS + Type ("default") fallback
+		var dmc RoleMFSCharge
 		err = db.WithContext(ctx).
 			Where("role_name = ? AND provider = ? AND mfs_type = ?", "default", provider, mfsType).
-			First(&gmc).Error
+			First(&dmc).Error
 		if err == nil {
 			return ChargeRates{
-				DepositChargePct:      gmc.DepositChargePct,
-				WithdrawChargePct:     gmc.WithdrawChargePct,
-				DepositCommissionPct:  gmc.DepositCommissionPct,
-				WithdrawCommissionPct: gmc.WithdrawCommissionPct,
+				DepositChargePct:      dmc.DepositChargePct,
+				WithdrawChargePct:     dmc.WithdrawChargePct,
+				DepositCommissionPct:  dmc.DepositCommissionPct,
+				WithdrawCommissionPct: dmc.WithdrawCommissionPct,
 			}, nil
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return ChargeRates{}, err
 		}
 	}
-	return ChargeRates{
-		DepositChargePct:      u.DepositChargePct,
-		WithdrawChargePct:     u.WithdrawChargePct,
-		DepositCommissionPct:  u.DepositCommissionPct,
-		WithdrawCommissionPct: u.WithdrawCommissionPct,
-	}, nil
+	return ChargeRates{}, nil
 }

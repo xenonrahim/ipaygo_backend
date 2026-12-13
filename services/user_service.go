@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"backend/models"
 	"backend/utils"
@@ -16,11 +17,20 @@ type UserService struct {
 }
 
 type CreateUserInput struct {
-	Name      string
-	Email     string
-	Password  string
-	Role      string
-	PartnerID *int64
+	Name              string
+	Email             string
+	Password          string
+	Role              string
+	PartnerID         *int64
+	KYCBusiness       string
+	KYCPhone          string
+	KYCNID            string
+	KYCStatus         string
+	RedirectURL       string
+	CreditLimit       *float64
+	IsActive          *bool
+	DepositChargePct  *float64
+	WithdrawChargePct *float64
 }
 
 type UpdateUserInput struct {
@@ -75,12 +85,40 @@ func (s *UserService) CreateUser(ctx context.Context, actor *models.User, input 
 		partnerID = nil
 	}
 
+	if input.CreditLimit != nil && *input.CreditLimit < 0 {
+		return nil, NewError(http.StatusBadRequest, "credit_limit cannot be negative")
+	}
+	if input.DepositChargePct != nil && (*input.DepositChargePct < 0 || *input.DepositChargePct > 100) {
+		return nil, NewError(http.StatusBadRequest, "deposit_charge_pct must be between 0 and 100")
+	}
+	if input.WithdrawChargePct != nil && (*input.WithdrawChargePct < 0 || *input.WithdrawChargePct > 100) {
+		return nil, NewError(http.StatusBadRequest, "withdraw_charge_pct must be between 0 and 100")
+	}
+	kycStatus := strings.TrimSpace(input.KYCStatus)
+	if kycStatus != "" && kycStatus != models.KYCVerified && kycStatus != models.KYCPending {
+		return nil, NewError(http.StatusBadRequest, "kyc_status must be verified or pending")
+	}
+
+	opts := models.CreateUserOptions{
+		KYCBusiness: strings.TrimSpace(input.KYCBusiness),
+		KYCPhone:    strings.TrimSpace(input.KYCPhone),
+		KYCNID:      strings.TrimSpace(input.KYCNID),
+		RedirectURL: strings.TrimSpace(input.RedirectURL),
+	}
+	if actor.Role != models.RolePartner {
+		opts.KYCStatus = kycStatus
+		opts.CreditLimit = input.CreditLimit
+		opts.IsActive = input.IsActive
+		opts.DepositChargePct = input.DepositChargePct
+		opts.WithdrawChargePct = input.WithdrawChargePct
+	}
+
 	hash, err := utils.HashPassword(input.Password)
 	if err != nil {
 		return nil, WrapError(http.StatusInternalServerError, "failed to hash password", err)
 	}
 
-	user, err := models.CreateUser(ctx, s.DB, input.Name, strings.ToLower(input.Email), hash, input.Role, partnerID)
+	user, err := models.CreateUserWithOptions(ctx, s.DB, input.Name, strings.ToLower(input.Email), hash, input.Role, partnerID, opts)
 	if err != nil {
 		if strings.Contains(err.Error(), "duplicate key") {
 			return nil, NewError(http.StatusConflict, "email already exists")
@@ -114,6 +152,35 @@ func (s *UserService) UpdateStatus(ctx context.Context, actor *models.User, targ
 		return nil, WrapError(http.StatusInternalServerError, "failed to update user status", err)
 	}
 	return updated, nil
+}
+
+func (s *UserService) DeleteUser(ctx context.Context, actor *models.User, targetID int64) error {
+	if targetID == actor.ID {
+		return NewError(http.StatusBadRequest, "cannot delete your own account")
+	}
+
+	target, err := models.FindUserByID(ctx, s.DB, targetID)
+	if err != nil {
+		return WrapError(http.StatusInternalServerError, "database error", err)
+	}
+	if target == nil {
+		return NewError(http.StatusNotFound, "user not found")
+	}
+
+	if actor.Role == models.RolePartner {
+		if target.PartnerID == nil || *target.PartnerID != actor.ID {
+			return NewError(http.StatusForbidden, "you can only manage your own agents")
+		}
+	}
+
+	deleted, err := models.DeleteUserPermanently(ctx, s.DB, targetID)
+	if err != nil {
+		return WrapError(http.StatusInternalServerError, "failed to delete user", err)
+	}
+	if !deleted {
+		return NewError(http.StatusNotFound, "user not found")
+	}
+	return nil
 }
 
 func (s *UserService) GetUser(ctx context.Context, actor *models.User, targetID int64) (*models.User, error) {
@@ -220,4 +287,76 @@ func (s *UserService) ListPartnerAgents(ctx context.Context, actor *models.User,
 		return nil, WrapError(http.StatusInternalServerError, "failed to fetch partner agents", err)
 	}
 	return agents, nil
+}
+
+type ReviewKYCInput struct {
+	Status      string
+	Note        string
+	PartnerID   *int64
+	KYCPhone    *string
+	KYCNID      *string
+	KYCBusiness *string
+	KYCPhoto    *string
+	KYCDocument *string
+}
+
+func (s *UserService) ReviewKYC(ctx context.Context, actor *models.User, targetID int64, input ReviewKYCInput) (*models.User, error) {
+	if actor == nil || actor.Role != models.RoleAdmin {
+		return nil, NewError(http.StatusForbidden, "only admins can review KYC")
+	}
+	target, err := models.FindUserByID(ctx, s.DB, targetID)
+	if err != nil {
+		return nil, WrapError(http.StatusInternalServerError, "database error", err)
+	}
+	if target == nil {
+		return nil, NewError(http.StatusNotFound, "user not found")
+	}
+
+	status := strings.ToLower(strings.TrimSpace(input.Status))
+	if status != models.KYCVerified && status != models.KYCRejected && status != models.KYCPending {
+		return nil, NewError(http.StatusBadRequest, "status must be verified, rejected, or pending")
+	}
+
+	fields := map[string]any{
+		"kyc_status": status,
+		"kyc_note":   strings.TrimSpace(input.Note),
+	}
+	if input.KYCPhone != nil {
+		fields["kyc_phone"] = strings.TrimSpace(*input.KYCPhone)
+	}
+	if input.KYCNID != nil {
+		fields["kyc_nid"] = strings.TrimSpace(*input.KYCNID)
+	}
+	if input.KYCBusiness != nil {
+		fields["kyc_business"] = strings.TrimSpace(*input.KYCBusiness)
+	}
+	if input.KYCPhoto != nil {
+		fields["kyc_photo"] = strings.TrimSpace(*input.KYCPhoto)
+	}
+	if input.KYCDocument != nil {
+		fields["kyc_document"] = strings.TrimSpace(*input.KYCDocument)
+	}
+	if status == models.KYCVerified {
+		now := time.Now()
+		fields["kyc_verified_at"] = &now
+	} else {
+		fields["kyc_verified_at"] = nil
+	}
+
+	if target.Role == models.RoleAgent && input.PartnerID != nil {
+		partner, err := models.FindUserByID(ctx, s.DB, *input.PartnerID)
+		if err != nil {
+			return nil, WrapError(http.StatusInternalServerError, "failed to validate partner", err)
+		}
+		if partner == nil || partner.Role != models.RolePartner {
+			return nil, NewError(http.StatusBadRequest, "partner_id must reference a valid partner")
+		}
+		fields["partner_id"] = *input.PartnerID
+	}
+
+	updated, err := models.UpdateUserFields(ctx, s.DB, targetID, fields)
+	if err != nil {
+		return nil, WrapError(http.StatusInternalServerError, "failed to update KYC status", err)
+	}
+	return updated, nil
 }

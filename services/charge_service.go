@@ -37,6 +37,33 @@ type ChargeService struct {
 	DB *gorm.DB
 }
 
+type EffectiveMFSChargeRow struct {
+	Provider string `json:"provider"`
+	MFSType  string `json:"mfs_type"`
+	models.ChargeRates
+}
+
+func (s *ChargeService) ListMyEffectiveCharges(ctx context.Context, actor *models.User) ([]EffectiveMFSChargeRow, error) {
+	if actor == nil {
+		return nil, NewError(http.StatusUnauthorized, "unauthorized")
+	}
+	rows := make([]EffectiveMFSChargeRow, 0, len(allMFSProviders)*len(allMFSTypes))
+	for _, p := range allMFSProviders {
+		for _, t := range allMFSTypes {
+			r, err := models.ResolveEffectiveRates(ctx, s.DB, *actor, p, t)
+			if err != nil {
+				return nil, WrapError(http.StatusInternalServerError, "failed to resolve charges", err)
+			}
+			rows = append(rows, EffectiveMFSChargeRow{
+				Provider:    p,
+				MFSType:     t,
+				ChargeRates: r,
+			})
+		}
+	}
+	return rows, nil
+}
+
 func (s *ChargeService) ListDefaults(ctx context.Context) ([]models.RoleCharge, error) {
 	rows, err := models.ListRoleCharges(ctx, s.DB)
 	if err != nil {

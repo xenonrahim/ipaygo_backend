@@ -124,6 +124,77 @@ func CreateRole(ctx context.Context, db *gorm.DB, name, description string, perm
 	return &RoleWithPermissions{Name: role.Name, Description: role.Description, Permissions: perms}, nil
 }
 
+// UpdateRole updates a role's description and (for custom roles) optionally renames it.
+func UpdateRole(ctx context.Context, db *gorm.DB, currentName string, newName *string, description *string) (*RoleWithPermissions, error) {
+	exists, err := RoleExists(ctx, db, currentName)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrRoleNotFound
+	}
+
+	targetName := currentName
+	if newName != nil {
+		clean := strings.ToLower(strings.TrimSpace(*newName))
+		if clean != currentName {
+			switch currentName {
+			case RoleAdmin, RoleMerchant, RolePartner, RoleAgent:
+				return nil, ErrSystemRole
+			}
+			if !roleNamePattern.MatchString(clean) {
+				return nil, ErrInvalidRole
+			}
+			taken, err := RoleExists(ctx, db, clean)
+			if err != nil {
+				return nil, err
+			}
+			if taken {
+				return nil, ErrRoleExists
+			}
+			targetName = clean
+		}
+	}
+
+	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if description != nil {
+			if err := tx.Model(&Role{}).Where("name = ?", currentName).Update("description", strings.TrimSpace(*description)).Error; err != nil {
+				return err
+			}
+		}
+		if targetName != currentName {
+			if err := tx.Model(&Role{}).Where("name = ?", currentName).Update("name", targetName).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&RolePermission{}).Where("role_name = ?", currentName).Update("role_name", targetName).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&User{}).Where("role = ?", currentName).Update("role", targetName).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&RoleCharge{}).Where("role_name = ?", currentName).Update("role_name", targetName).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&RoleMFSCharge{}).Where("role_name = ?", currentName).Update("role_name", targetName).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	var updated Role
+	if err := db.WithContext(ctx).Where("name = ?", targetName).First(&updated).Error; err != nil {
+		return nil, err
+	}
+	perms, err := GetRolePermissions(ctx, db, targetName)
+	if err != nil {
+		return nil, err
+	}
+	return &RoleWithPermissions{Name: updated.Name, Description: updated.Description, Permissions: perms}, nil
+}
+
 // DeleteRole removes a custom role if it is not a core role and has no assigned users.
 func DeleteRole(ctx context.Context, db *gorm.DB, name string) error {
 	switch name {

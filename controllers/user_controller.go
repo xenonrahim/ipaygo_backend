@@ -1,25 +1,38 @@
 package controllers
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 
 	"backend/middleware"
 	"backend/services"
+	"backend/utils"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 type UserController struct {
 	Service *services.UserService
+	DB      *gorm.DB
 }
 
 type createUserRequest struct {
-	Name      string `json:"name" binding:"required"`
-	Email     string `json:"email" binding:"required,email"`
-	Password  string `json:"password" binding:"required,min=6"`
-	Role      string `json:"role" binding:"required"`
-	PartnerID *int64 `json:"partner_id"`
+	Name              string   `json:"name" binding:"required"`
+	Email             string   `json:"email" binding:"required,email"`
+	Password          string   `json:"password" binding:"required,min=6"`
+	Role              string   `json:"role" binding:"required"`
+	PartnerID         *int64   `json:"partner_id"`
+	KYCBusiness       string   `json:"kyc_business"`
+	KYCPhone          string   `json:"kyc_phone"`
+	KYCNID            string   `json:"kyc_nid"`
+	KYCStatus         string   `json:"kyc_status"`
+	RedirectURL       string   `json:"redirect_url"`
+	CreditLimit       *float64 `json:"credit_limit"`
+	IsActive          *bool    `json:"is_active"`
+	DepositChargePct  *float64 `json:"deposit_charge_pct"`
+	WithdrawChargePct *float64 `json:"withdraw_charge_pct"`
 }
 
 type updateStatusRequest struct {
@@ -62,16 +75,49 @@ func (uc *UserController) CreateUser(c *gin.Context) {
 	}
 
 	user, err := uc.Service.CreateUser(c.Request.Context(), middleware.CurrentUser(c), services.CreateUserInput{
-		Name:      req.Name,
-		Email:     req.Email,
-		Password:  req.Password,
-		Role:      req.Role,
-		PartnerID: req.PartnerID,
+		Name:              req.Name,
+		Email:             req.Email,
+		Password:          req.Password,
+		Role:              req.Role,
+		PartnerID:         req.PartnerID,
+		KYCBusiness:       req.KYCBusiness,
+		KYCPhone:          req.KYCPhone,
+		KYCNID:            req.KYCNID,
+		KYCStatus:         req.KYCStatus,
+		RedirectURL:       req.RedirectURL,
+		CreditLimit:       req.CreditLimit,
+		IsActive:          req.IsActive,
+		DepositChargePct:  req.DepositChargePct,
+		WithdrawChargePct: req.WithdrawChargePct,
 	})
 	if err != nil {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})
 		return
+	}
+
+	if uc.DB != nil {
+		if smtpCfg, err := utils.LoadSMTPConfig(c.Request.Context(), uc.DB); err == nil && smtpCfg.Enabled {
+			to := user.Email
+			name := user.Name
+			role := user.Role
+			pwd := req.Password
+			go func() {
+				html := fmt.Sprintf(
+					`<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
+						<h2 style="margin:0 0 12px;color:#0f172a;">Your Account is Ready</h2>
+						<p style="color:#475569;line-height:1.6;">Hello <strong>%s</strong>, an administrator created your <strong>%s</strong> account.</p>
+						<div style="margin:14px 0;padding:12px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;color:#0f172a;">
+							<div><strong>Email:</strong> %s</div>
+							<div><strong>Temporary Password:</strong> %s</div>
+						</div>
+						<p style="color:#64748b;font-size:12px;">Please sign in and change your password from Account Settings.</p>
+					</div>`,
+					name, role, to, pwd,
+				)
+				_ = utils.SendEmail(smtpCfg, to, "Account Created — Login Credentials", html)
+			}()
+		}
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"user": user})
@@ -162,4 +208,60 @@ func (uc *UserController) ListPartnerAgents(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"agents": agents})
+}
+
+type reviewKYCRequest struct {
+	Status      string  `json:"status" binding:"required"`
+	Note        string  `json:"note"`
+	PartnerID   *int64  `json:"partner_id"`
+	KYCPhone    *string `json:"kyc_phone"`
+	KYCNID      *string `json:"kyc_nid"`
+	KYCBusiness *string `json:"kyc_business"`
+	KYCPhoto    *string `json:"kyc_photo"`
+	KYCDocument *string `json:"kyc_document"`
+}
+
+func (uc *UserController) ReviewKYC(c *gin.Context) {
+	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+		return
+	}
+	var req reviewKYCRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "status is required"})
+		return
+	}
+	updated, err := uc.Service.ReviewKYC(c.Request.Context(), middleware.CurrentUser(c), targetID, services.ReviewKYCInput{
+		Status:      req.Status,
+		Note:        req.Note,
+		PartnerID:   req.PartnerID,
+		KYCPhone:    req.KYCPhone,
+		KYCNID:      req.KYCNID,
+		KYCBusiness: req.KYCBusiness,
+		KYCPhoto:    req.KYCPhoto,
+		KYCDocument: req.KYCDocument,
+	})
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user": updated})
+}
+
+func (uc *UserController) DeleteUser(c *gin.Context) {
+	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+		return
+	}
+
+	if err := uc.Service.DeleteUser(c.Request.Context(), middleware.CurrentUser(c), targetID); err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"deleted": true, "id": targetID})
 }

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,12 +11,63 @@ import (
 	"backend/middleware"
 	"backend/models"
 	"backend/services"
+	"backend/utils"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 type BalanceController struct {
 	Service *services.BalanceService
+	DB      *gorm.DB
+	Hub     *utils.WSHub
+}
+
+func (bc *BalanceController) notifyAdminsForRequest(ctx context.Context, user *models.User, txn *models.TransactionView) {
+	if bc.DB == nil || txn == nil {
+		return
+	}
+	kindLabel, tone := "Deposit", "info"
+	if txn.Kind == models.TxnWithdrawal {
+		kindLabel, tone = "Withdrawal", "warning"
+	}
+	who := "Merchant"
+	if user != nil && user.Name != "" {
+		who = user.Name
+	}
+	tid := txn.ID
+	models.NotifyAdmins(
+		ctx,
+		bc.DB,
+		fmt.Sprintf("New %s Request", kindLabel),
+		fmt.Sprintf("%s requested ৳%.0f (%s) · %s", who, txn.Amount, txn.Method, txn.Reference),
+		tone,
+		"/transactions",
+		&tid,
+	)
+}
+
+func (bc *BalanceController) syncPaymentSession(ctx context.Context, txnID int64, status string) {
+	if bc.DB == nil {
+		return
+	}
+	var sess models.PaymentSession
+	if err := bc.DB.WithContext(ctx).Where("transaction_id = ?", txnID).Order("id DESC").First(&sess).Error; err != nil {
+		return
+	}
+	_ = bc.DB.WithContext(ctx).Model(&models.PaymentSession{}).Where("id = ?", sess.ID).Updates(map[string]any{
+		"status":     status,
+		"updated_at": time.Now(),
+	}).Error
+	if bc.Hub != nil {
+		bc.Hub.Broadcast(sess.Token, gin.H{
+			"type":         "status",
+			"status":       status,
+			"trx_id":       sess.TrxID,
+			"reference":    sess.Reference,
+			"redirect_url": sess.RedirectURL,
+		})
+	}
 }
 
 type adjustBalanceRequest struct {
@@ -85,6 +137,10 @@ func (bc *BalanceController) AdjustBalance(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "amount (> 0) and direction are required"})
 		return
 	}
+	if !isWholePositiveAmount(req.Amount) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "amount must be a positive whole number (no decimals)"})
+		return
+	}
 	user, txn, err := bc.Service.AdjustBalance(c.Request.Context(), middleware.CurrentUser(c), targetID, req.Direction, req.Amount, req.Note)
 	bc.respond(c, user, txn, err)
 }
@@ -113,6 +169,10 @@ func (bc *BalanceController) createMove(c *gin.Context, fn serviceMoveFn) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "amount (> 0) is required"})
 		return
 	}
+	if !isWholePositiveAmount(req.Amount) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "amount must be a positive whole number (no decimals)"})
+		return
+	}
 	// ?draft=true works as well as "draft": true in the body.
 	asDraft := req.Draft || c.Query("draft") == "true"
 	user, txn, err := fn(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), services.MoveRequestInput{
@@ -125,6 +185,9 @@ func (bc *BalanceController) createMove(c *gin.Context, fn serviceMoveFn) {
 		IdempotencyKey: c.GetHeader("Idempotency-Key"),
 		AsDraft:        asDraft,
 	})
+	if err == nil && txn != nil && (txn.Status == models.StatusPending || txn.Status == models.StatusProcessing) {
+		bc.notifyAdminsForRequest(c.Request.Context(), user, txn)
+	}
 	bc.respond(c, user, txn, err)
 }
 
@@ -137,6 +200,10 @@ func (bc *BalanceController) Transfer(c *gin.Context) {
 	var req transferRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "amount (> 0) is required"})
+		return
+	}
+	if !isWholePositiveAmount(req.Amount) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "amount must be a positive whole number (no decimals)"})
 		return
 	}
 	direction := req.Direction
@@ -176,6 +243,10 @@ func (bc *BalanceController) UpdateDraft(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
 		return
 	}
+	if req.Amount != nil && !isWholePositiveAmount(*req.Amount) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "amount must be a positive whole number (no decimals)"})
+		return
+	}
 	user, txn, err := bc.Service.UpdateDraft(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id, models.DraftPatch{
 		Amount:    req.Amount,
 		Method:    req.Method,
@@ -192,6 +263,9 @@ func (bc *BalanceController) SubmitDraft(c *gin.Context) {
 		return
 	}
 	user, txn, err := bc.Service.SubmitDraft(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id)
+	if err == nil && txn != nil && (txn.Status == models.StatusPending || txn.Status == models.StatusProcessing) {
+		bc.notifyAdminsForRequest(c.Request.Context(), user, txn)
+	}
 	bc.respond(c, user, txn, err)
 }
 
@@ -230,6 +304,26 @@ func (bc *BalanceController) Approve(c *gin.Context) {
 	var req reviewRequest
 	_ = c.ShouldBindJSON(&req)
 	user, txn, err := bc.Service.ApproveTransaction(c.Request.Context(), middleware.CurrentUser(c), id, req.text())
+	if err == nil {
+		bc.syncPaymentSession(c.Request.Context(), id, "completed")
+		if txn != nil && user != nil {
+			kindLabel := "Deposit"
+			if txn.Kind == models.TxnWithdrawal {
+				kindLabel = "Withdrawal"
+			}
+			tid := txn.ID
+			models.NotifyUser(
+				c.Request.Context(),
+				bc.DB,
+				txn.UserID,
+				fmt.Sprintf("%s Approved", kindLabel),
+				fmt.Sprintf("%s · ৳%.0f completed. Balance: ৳%.2f", txn.Reference, txn.Amount, user.Balance),
+				"success",
+				"/transactions",
+				&tid,
+			)
+		}
+	}
 	bc.respond(c, user, txn, err)
 }
 
@@ -241,6 +335,30 @@ func (bc *BalanceController) Reject(c *gin.Context) {
 	var req reviewRequest
 	_ = c.ShouldBindJSON(&req)
 	user, txn, err := bc.Service.RejectTransaction(c.Request.Context(), middleware.CurrentUser(c), id, req.text())
+	if err == nil {
+		bc.syncPaymentSession(c.Request.Context(), id, "failed")
+		if txn != nil {
+			kindLabel := "Deposit"
+			if txn.Kind == models.TxnWithdrawal {
+				kindLabel = "Withdrawal"
+			}
+			msg := fmt.Sprintf("%s · ৳%.0f rejected", txn.Reference, txn.Amount)
+			if reason := strings.TrimSpace(req.text()); reason != "" {
+				msg += ": " + reason
+			}
+			tid := txn.ID
+			models.NotifyUser(
+				c.Request.Context(),
+				bc.DB,
+				txn.UserID,
+				fmt.Sprintf("%s Rejected", kindLabel),
+				msg,
+				"danger",
+				"/transactions",
+				&tid,
+			)
+		}
+	}
 	bc.respond(c, user, txn, err)
 }
 
@@ -355,10 +473,26 @@ func parseDate(v string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func (bc *BalanceController) StreamTransactionsWS(c *gin.Context) {
+	if bc.Hub == nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
+	client, err := utils.UpgradeWebSocket(c.Writer, c.Request)
+	if err != nil {
+		return
+	}
+	bc.Hub.Add("ledger", client)
+	_ = client.SendJSON(gin.H{"type": "connected"})
+}
+
 func (bc *BalanceController) respond(c *gin.Context, user *models.User, txn *models.TransactionView, err error) {
 	if err != nil {
 		bc.fail(c, err)
 		return
+	}
+	if bc.Hub != nil {
+		bc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
 	}
 	c.JSON(http.StatusOK, gin.H{"user": user, "transaction": txn})
 }

@@ -12,6 +12,10 @@ const (
 	RoleMerchant = "merchant"
 	RolePartner  = "partner"
 	RoleAgent    = "agent"
+
+	KYCVerified = "verified"
+	KYCPending  = "pending"
+	KYCRejected = "rejected"
 )
 
 // User is the GORM model for the users table. Fields tagged `gorm:"-"` are
@@ -30,9 +34,20 @@ type User struct {
 	WithdrawChargePct     float64   `gorm:"column:withdraw_charge_pct;type:numeric(6,2);not null;default:0" json:"withdraw_charge_pct"`
 	DepositCommissionPct  float64   `gorm:"column:deposit_commission_pct;type:numeric(6,2);not null;default:0" json:"deposit_commission_pct"`
 	WithdrawCommissionPct float64   `gorm:"column:withdraw_commission_pct;type:numeric(6,2);not null;default:0" json:"withdraw_commission_pct"`
-	IsActive              bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	IsActive              bool       `gorm:"column:is_active;not null;default:true" json:"is_active"`
+	KYCStatus             string     `gorm:"column:kyc_status;size:24;not null;default:'verified';index" json:"kyc_status"`
+	KYCPhone              string     `gorm:"column:kyc_phone;size:32;not null;default:''" json:"kyc_phone"`
+	KYCNID                string     `gorm:"column:kyc_nid;size:64;not null;default:''" json:"kyc_nid"`
+	KYCBusiness           string     `gorm:"column:kyc_business;size:160;not null;default:''" json:"kyc_business"`
+	KYCPhoto              string     `gorm:"column:kyc_photo;type:text;not null;default:''" json:"kyc_photo"`
+	KYCDocument           string     `gorm:"column:kyc_document;type:text;not null;default:''" json:"kyc_document"`
+	KYCNote               string     `gorm:"column:kyc_note;size:255;not null;default:''" json:"kyc_note"`
+	KYCSubmittedAt        *time.Time `gorm:"column:kyc_submitted_at" json:"kyc_submitted_at,omitempty"`
+	KYCVerifiedAt         *time.Time `gorm:"column:kyc_verified_at" json:"kyc_verified_at,omitempty"`
+	AvatarURL             string     `gorm:"column:avatar_url;type:text;not null;default:''" json:"avatar_url"`
+	RedirectURL           string     `gorm:"column:redirect_url;type:text;not null;default:''" json:"redirect_url"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
 
 	// Computed, not persisted.
 	PartnerName *string `gorm:"-" json:"partner_name,omitempty"`
@@ -40,6 +55,18 @@ type User struct {
 }
 
 func (User) TableName() string { return "users" }
+
+type PasswordResetToken struct {
+	ID        int64      `gorm:"primaryKey"`
+	UserID    int64      `gorm:"column:user_id;index;not null"`
+	Email     string     `gorm:"size:160;index;not null"`
+	Code      string     `gorm:"size:16;not null"`
+	ExpiresAt time.Time  `gorm:"column:expires_at;not null"`
+	UsedAt    *time.Time `gorm:"column:used_at"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+func (PasswordResetToken) TableName() string { return "password_reset_tokens" }
 
 func IsValidRole(role string) bool {
 	switch role {
@@ -179,27 +206,91 @@ func ListUsers(ctx context.Context, db *gorm.DB, roleFilter string, partnerID *i
 	return users, nil
 }
 
+// CreateUserOptions holds optional profile, limit, and rate overrides when an admin creates an account.
+type CreateUserOptions struct {
+	KYCBusiness       string
+	KYCPhone          string
+	KYCNID            string
+	KYCStatus         string
+	RedirectURL       string
+	CreditLimit       *float64
+	IsActive          *bool
+	DepositChargePct  *float64
+	WithdrawChargePct *float64
+}
+
 // CreateUser inserts a new user, inheriting default charge/commission rates (flat and per-MFS/type) from their role.
 func CreateUser(ctx context.Context, db *gorm.DB, name, email, passwordHash, role string, partnerID *int64) (*User, error) {
-	rc, err := GetRoleCharge(ctx, db, role)
-	if err != nil {
-		return nil, err
+	return CreateUserWithOptions(ctx, db, name, email, passwordHash, role, partnerID, CreateUserOptions{})
+}
+
+// CreateUserWithOptions inserts a new user with optional profile, credit limit, status, and charge overrides.
+func CreateUserWithOptions(ctx context.Context, db *gorm.DB, name, email, passwordHash, role string, partnerID *int64, opts CreateUserOptions) (*User, error) {
+	isActive := true
+	if opts.IsActive != nil {
+		isActive = *opts.IsActive
 	}
-	roleMFS, err := ListRoleMFSCharges(ctx, db, role)
-	if err != nil {
-		return nil, err
+	kycStatus := KYCVerified
+	if opts.KYCStatus != "" {
+		kycStatus = opts.KYCStatus
+	}
+	var kycVerifiedAt *time.Time
+	if kycStatus == KYCVerified {
+		now := time.Now()
+		kycVerifiedAt = &now
 	}
 	u := User{
-		Name:                  name,
-		Email:                 email,
-		PasswordHash:          passwordHash,
-		Role:                  role,
-		PartnerID:             partnerID,
-		DepositChargePct:      rc.DepositChargePct,
-		WithdrawChargePct:     rc.WithdrawChargePct,
-		DepositCommissionPct:  rc.DepositCommissionPct,
-		WithdrawCommissionPct: rc.WithdrawCommissionPct,
+		Name:          name,
+		Email:         email,
+		PasswordHash:  passwordHash,
+		Role:          role,
+		PartnerID:     partnerID,
+		IsActive:      isActive,
+		KYCStatus:     kycStatus,
+		KYCVerifiedAt: kycVerifiedAt,
+		KYCBusiness:   opts.KYCBusiness,
+		KYCPhone:      opts.KYCPhone,
+		KYCNID:        opts.KYCNID,
+		RedirectURL:   opts.RedirectURL,
 	}
+	if opts.CreditLimit != nil {
+		u.CreditLimit = *opts.CreditLimit
+	}
+	return createUserWithKYCAndOverrides(ctx, db, u, opts.DepositChargePct, opts.WithdrawChargePct)
+}
+
+// CreateSelfRegisteredUser inserts a public self-registered user with pending KYC status.
+func CreateSelfRegisteredUser(ctx context.Context, db *gorm.DB, u User) (*User, error) {
+	now := time.Now()
+	u.IsActive = true
+	u.KYCStatus = KYCPending
+	u.KYCSubmittedAt = &now
+	return createUserWithKYC(ctx, db, u)
+}
+
+func createUserWithKYC(ctx context.Context, db *gorm.DB, u User) (*User, error) {
+	return createUserWithKYCAndOverrides(ctx, db, u, nil, nil)
+}
+
+func createUserWithKYCAndOverrides(ctx context.Context, db *gorm.DB, u User, overrideDepositCharge, overrideWithdrawCharge *float64) (*User, error) {
+	rc, err := GetRoleCharge(ctx, db, u.Role)
+	if err != nil {
+		return nil, err
+	}
+	roleMFS, err := ListRoleMFSCharges(ctx, db, u.Role)
+	if err != nil {
+		return nil, err
+	}
+	u.DepositChargePct = rc.DepositChargePct
+	u.WithdrawChargePct = rc.WithdrawChargePct
+	if overrideDepositCharge != nil {
+		u.DepositChargePct = *overrideDepositCharge
+	}
+	if overrideWithdrawCharge != nil {
+		u.WithdrawChargePct = *overrideWithdrawCharge
+	}
+	u.DepositCommissionPct = rc.DepositCommissionPct
+	u.WithdrawCommissionPct = rc.WithdrawCommissionPct
 	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&u).Error; err != nil {
 			return err
@@ -228,6 +319,17 @@ func CreateUser(ctx context.Context, db *gorm.DB, name, email, passwordHash, rol
 	return FindUserByID(ctx, db, u.ID)
 }
 
+// ListActiveVerifiedPartners returns active, KYC-verified partners for public registration dropdowns.
+func ListActiveVerifiedPartners(ctx context.Context, db *gorm.DB) ([]User, error) {
+	var rows []User
+	err := db.WithContext(ctx).
+		Select("id, name").
+		Where("role = ? AND is_active = ? AND kyc_status = ?", RolePartner, true, KYCVerified).
+		Order("name ASC").
+		Find(&rows).Error
+	return rows, err
+}
+
 // UpdateUserFields applies a partial update (name, role, partner_id, is_active)
 // and returns the refreshed user, or nil if the id does not exist.
 func UpdateUserFields(ctx context.Context, db *gorm.DB, id int64, fields map[string]any) (*User, error) {
@@ -254,4 +356,44 @@ func UpdateUserStatus(ctx context.Context, db *gorm.DB, id int64, isActive bool)
 		return nil, nil
 	}
 	return FindUserByID(ctx, db, id)
+}
+
+// DeleteUserPermanently removes a user and all user-owned records in a transaction.
+func DeleteUserPermanently(ctx context.Context, db *gorm.DB, id int64) (bool, error) {
+	var deleted bool
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Detach any agents assigned to this partner.
+		if err := tx.Model(&User{}).Where("partner_id = ?", id).Update("partner_id", nil).Error; err != nil {
+			return err
+		}
+		// Clear counterparty references on other users' ledger entries before removing user's own rows.
+		if err := tx.Model(&BalanceTransaction{}).Where("counterparty_id = ?", id).Update("counterparty_id", nil).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&BalanceTransaction{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("merchant_id = ?", id).Delete(&PaymentSession{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&UserMFSCharge{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&MFSAccount{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&DeveloperConfig{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&PasswordResetToken{}).Error; err != nil {
+			return err
+		}
+		res := tx.Where("id = ?", id).Delete(&User{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deleted = res.RowsAffected > 0
+		return nil
+	})
+	return deleted, err
 }

@@ -73,6 +73,9 @@ func (s *BalanceService) RequestWithdrawal(ctx context.Context, actor *models.Us
 }
 
 func (s *BalanceService) createMove(ctx context.Context, actor *models.User, perms []string, input MoveRequestInput, isDeposit bool) (*models.User, *models.TransactionView, error) {
+	if !isReviewer(perms) && actor.KYCStatus != models.KYCVerified {
+		return nil, nil, NewError(http.StatusForbidden, "your account KYC is not verified yet — waiting for admin approval")
+	}
 	if input.TargetID != actor.ID && !isReviewer(perms) {
 		// A partner may raise a request on behalf of one of its own agents.
 		owned, err := s.isOwnAgent(ctx, actor, input.TargetID)
@@ -118,12 +121,18 @@ func (s *BalanceService) UpdateDraft(ctx context.Context, actor *models.User, pe
 	return mapBalanceResult(user, txn, err)
 }
 
-// SubmitDraft sends a draft in for review.
+// SubmitDraft sends a draft in for review; reviewers/admins auto-complete it immediately.
 func (s *BalanceService) SubmitDraft(ctx context.Context, actor *models.User, perms []string, txnID int64) (*models.User, *models.TransactionView, error) {
 	if _, err := s.authorizeDraft(ctx, actor, perms, txnID); err != nil {
 		return nil, nil, err
 	}
 	user, txn, err := models.SubmitDraft(ctx, s.DB, txnID, actor.ID)
+	if err != nil {
+		return mapBalanceResult(user, txn, err)
+	}
+	if isReviewer(perms) {
+		user, txn, err = models.ApproveTransaction(ctx, s.DB, txnID, actor.ID, "")
+	}
 	return mapBalanceResult(user, txn, err)
 }
 

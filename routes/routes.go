@@ -9,6 +9,7 @@ import (
 	"backend/controllers"
 	"backend/middleware"
 	"backend/services"
+	"backend/utils"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -47,27 +48,57 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	mfsSvc := &services.MFSService{DB: db}
 	chargeSvc := &services.ChargeService{DB: db}
 
-	authCtrl := &controllers.AuthController{Service: authSvc}
-	userCtrl := &controllers.UserController{Service: userSvc}
+	wsHub := utils.NewWSHub()
+	authCtrl := &controllers.AuthController{Service: authSvc, DB: db}
+	userCtrl := &controllers.UserController{Service: userSvc, DB: db}
 	roleCtrl := &controllers.RoleController{Service: roleSvc}
-	balanceCtrl := &controllers.BalanceController{Service: balanceSvc}
+	balanceCtrl := &controllers.BalanceController{Service: balanceSvc, DB: db, Hub: wsHub}
 	mfsCtrl := &controllers.MFSController{Service: mfsSvc}
 	chargeCtrl := &controllers.ChargeController{Service: chargeSvc}
+	rateLimitCtrl := &controllers.RateLimitController{DB: db}
+	envCtrl := &controllers.EnvironmentController{DB: db}
+	gatewayCtrl := &controllers.GatewayController{DB: db}
+	brandCtrl := &controllers.BrandController{DB: db}
+	noticeCtrl := &controllers.NoticeController{DB: db}
+	userNotifCtrl := &controllers.UserNotificationController{DB: db}
+	smtpCtrl := &controllers.SMTPController{DB: db}
+	developerCtrl := &controllers.DeveloperController{DB: db}
+	paymentCtrl := &controllers.PaymentController{DB: db, Hub: wsHub}
 
 	api := router.Group("/api")
+	api.Use(middleware.RateLimitAndIPBlock(db))
 	{
 		api.POST("/auth/login", authCtrl.Login)
+		api.POST("/auth/register", authCtrl.Register)
+		api.POST("/auth/forgot-password", authCtrl.ForgotPassword)
+		api.POST("/auth/reset-password", authCtrl.ResetPassword)
+		api.GET("/auth/partners", authCtrl.PublicPartners)
+		api.GET("/brand-settings", brandCtrl.GetBrandSettings)
+
+		// Public hosted checkout session & WebSocket status stream
+		api.POST("/payments/demo", paymentCtrl.DemoInitiate)
+		api.GET("/payments/session/:token", paymentCtrl.GetSession)
+		api.POST("/payments/session/:token/submit", paymentCtrl.SubmitSession)
+		api.POST("/developers/verify", developerCtrl.VerifyKey)
+		api.GET("/ws/payments/:token", paymentCtrl.StreamWS)
+		api.GET("/ws/transactions", balanceCtrl.StreamTransactionsWS)
 
 		protected := api.Group("")
 		protected.Use(middleware.AuthRequired(cfg, db))
 		{
 			protected.GET("/auth/me", authCtrl.Me)
+			protected.GET("/auth/my-charges", chargeCtrl.ListMyEffectiveCharges)
+			protected.PATCH("/auth/profile", authCtrl.UpdateProfile)
+			protected.POST("/auth/change-password", authCtrl.ChangePassword)
+			protected.PUT("/auth/kyc", authCtrl.SubmitKYC)
 
 			protected.GET("/users", middleware.RequireAnyPermission("users:read", "agents:read"), userCtrl.ListUsers)
 			protected.POST("/users", middleware.RequireAnyPermission("users:create", "agents:manage"), userCtrl.CreateUser)
 			protected.GET("/users/:id", middleware.RequireAnyPermission("users:read", "agents:read"), userCtrl.GetUser)
 			protected.PATCH("/users/:id", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateUser)
 			protected.PATCH("/users/:id/status", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateStatus)
+			protected.PATCH("/users/:id/kyc", middleware.RequireAnyPermission("users:update"), userCtrl.ReviewKYC)
+			protected.DELETE("/users/:id", middleware.RequireAnyPermission("users:delete"), userCtrl.DeleteUser)
 			protected.GET("/partners/:id/agents", middleware.RequireAnyPermission("users:read", "agents:read"), userCtrl.ListPartnerAgents)
 
 			protected.POST("/users/:id/impersonate", middleware.RequireAnyPermission("users:read"), authCtrl.Impersonate)
@@ -107,10 +138,52 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.POST("/users/:id/mfs", mfsCtrl.Add)
 			protected.GET("/mfs/lookup", middleware.RequireAnyPermission("transactions:create", "transactions:read"), mfsCtrl.Lookup)
 			protected.PATCH("/mfs/:id", mfsCtrl.Toggle)
+			protected.PATCH("/mfs/:id/limits", mfsCtrl.UpdateLimits)
 			protected.DELETE("/mfs/:id", mfsCtrl.Delete)
+
+			// System Rate Limiting & Environment (Admin)
+			protected.GET("/system/rate-limits", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.GetRateLimits)
+			protected.PUT("/system/rate-limits", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.SaveRateLimits)
+			protected.GET("/system/blocked-ips", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.ListBlockedIPs)
+			protected.POST("/system/blocked-ips", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.BlockIP)
+			protected.DELETE("/system/blocked-ips", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.UnblockAllIPs)
+			protected.DELETE("/system/blocked-ips/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.UnblockIP)
+			protected.GET("/system/payment-ips", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.ListPaymentIPs)
+			protected.GET("/system/environment", envCtrl.GetEnvironment)
+			protected.PUT("/system/environment", middleware.RequireAnyPermission("roles:manage", "balance:manage"), envCtrl.SaveEnvironment)
+			protected.GET("/system/smtp", middleware.RequireAnyPermission("roles:manage", "balance:manage"), smtpCtrl.GetSMTPSettings)
+			protected.PUT("/system/smtp", middleware.RequireAnyPermission("roles:manage", "balance:manage"), smtpCtrl.SaveSMTPSettings)
+			protected.POST("/system/smtp/test", middleware.RequireAnyPermission("roles:manage", "balance:manage"), smtpCtrl.TestSMTPSettings)
+
+			// Gateway & Aggregators (Admin)
+			protected.GET("/gateway/aggregators", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.GetGatewayState)
+			protected.POST("/gateway/aggregators", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.CreateAggregator)
+			protected.PATCH("/gateway/aggregators/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.UpdateAggregator)
+			protected.DELETE("/gateway/aggregators/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.DeleteAggregator)
+			protected.PUT("/gateway/routing", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.SaveGatewayRouting)
+			protected.PUT("/brand-settings", middleware.RequireAnyPermission("roles:manage", "balance:manage"), brandCtrl.SaveBrandSettings)
+
+			// Admin Notices / Announcements
+			protected.GET("/notices", noticeCtrl.ListNotices)
+			protected.POST("/notices", middleware.RequireAnyPermission("roles:manage", "balance:manage"), noticeCtrl.CreateNotice)
+			protected.PATCH("/notices/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), noticeCtrl.UpdateNotice)
+			protected.DELETE("/notices/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), noticeCtrl.DeleteNotice)
+
+			// Per-user real-time notifications (admin approval alerts, merchant updates)
+			protected.GET("/user-notifications", userNotifCtrl.List)
+			protected.POST("/user-notifications/:id/read", userNotifCtrl.MarkRead)
+			protected.POST("/user-notifications/read-all", userNotifCtrl.MarkAllRead)
+			protected.DELETE("/user-notifications", userNotifCtrl.ClearAll)
+
+			// Merchant / User Developer Config & Payment Initiation
+			protected.GET("/developers/config", developerCtrl.GetDeveloperConfig)
+			protected.PUT("/developers/config", developerCtrl.SaveDeveloperConfig)
+			protected.POST("/developers/webhooks/test", developerCtrl.TestWebhook)
+			protected.POST("/payments/initiate", middleware.RequireAnyPermission("transactions:create"), paymentCtrl.Initiate)
 
 			protected.GET("/roles", middleware.RequireAnyPermission("roles:read"), roleCtrl.ListRoles)
 			protected.POST("/roles", middleware.RequireAnyPermission("roles:manage"), roleCtrl.CreateRole)
+			protected.PATCH("/roles/:role", middleware.RequireAnyPermission("roles:manage"), roleCtrl.UpdateRole)
 			protected.DELETE("/roles/:role", middleware.RequireAnyPermission("roles:manage"), roleCtrl.DeleteRole)
 			protected.PUT("/roles/:role/permissions", middleware.RequireAnyPermission("roles:manage"), roleCtrl.UpdateRolePermissions)
 
@@ -127,7 +200,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.GET("/partners/:id/agent-mfs-charges", middleware.RequireAnyPermission("users:read", "agents:read", "balance:manage", "roles:manage"), chargeCtrl.ListPartnerAgentMFSCharges)
 			protected.PUT("/partners/:id/agent-mfs-charges", middleware.RequireAnyPermission("roles:manage", "balance:manage", "users:update", "agents:read"), chargeCtrl.UpsertPartnerAgentMFSCharge)
 			protected.DELETE("/partners/:id/agent-mfs-charges", middleware.RequireAnyPermission("roles:manage", "balance:manage", "users:update", "agents:read"), chargeCtrl.DeletePartnerAgentMFSCharge)
-			protected.GET("/charges/profit", middleware.RequireAnyPermission("balance:manage", "transactions:read"), chargeCtrl.ProfitSummary)
+			protected.GET("/charges/profit", middleware.RequireAnyPermission("balance:manage", "roles:manage"), chargeCtrl.ProfitSummary)
 		}
 	}
 

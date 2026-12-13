@@ -15,6 +15,16 @@ type ChargeController struct {
 	Service *services.ChargeService
 }
 
+func (cc *ChargeController) ListMyEffectiveCharges(c *gin.Context) {
+	rows, err := cc.Service.ListMyEffectiveCharges(c.Request.Context(), middleware.CurrentUser(c))
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"charges": rows})
+}
+
 func (cc *ChargeController) ListDefaults(c *gin.Context) {
 	rows, err := cc.Service.ListDefaults(c.Request.Context())
 	if err != nil {

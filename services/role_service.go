@@ -42,6 +42,24 @@ func (s *RoleService) CreateRole(ctx context.Context, name, description string, 
 	}
 }
 
+func (s *RoleService) UpdateRole(ctx context.Context, currentName string, newName *string, description *string) (*models.RoleWithPermissions, error) {
+	role, err := models.UpdateRole(ctx, s.DB, currentName, newName, description)
+	switch {
+	case errors.Is(err, models.ErrRoleNotFound):
+		return nil, NewError(http.StatusNotFound, "role not found")
+	case errors.Is(err, models.ErrSystemRole):
+		return nil, NewError(http.StatusBadRequest, "core system roles cannot be renamed")
+	case errors.Is(err, models.ErrInvalidRole):
+		return nil, NewError(http.StatusBadRequest, "role name must be 2-31 lowercase letters, digits, '-' or '_'")
+	case errors.Is(err, models.ErrRoleExists):
+		return nil, NewError(http.StatusConflict, "role already exists")
+	case err != nil:
+		return nil, WrapError(http.StatusInternalServerError, "failed to update role", err)
+	default:
+		return role, nil
+	}
+}
+
 func (s *RoleService) DeleteRole(ctx context.Context, name string) error {
 	err := models.DeleteRole(ctx, s.DB, name)
 	switch {

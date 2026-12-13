@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 
@@ -46,16 +47,70 @@ func IsValidMFSType(t string) bool {
 	}
 }
 
-// MFSProviderSetting stores operator metadata, custom logo, and active status.
+// MFSChannelLimits holds per-SIM default limits for a single channel (Personal, Merchant, or Agent).
+type MFSChannelLimits struct {
+	P2PMinAmount  float64
+	P2PMaxAmount  float64
+	P2PDailyLimit float64
+	P2CMinAmount  float64
+	P2CMaxAmount  float64
+	P2CDailyLimit float64
+	P2AMinAmount  float64
+	P2AMaxAmount  float64
+	P2ADailyLimit float64
+}
+
+// MFSProviderSetting stores operator metadata, custom logo, channel availability, per-channel limits, and active status.
 type MFSProviderSetting struct {
-	Code      string    `gorm:"primaryKey;size:16" json:"code"`
-	Name      string    `gorm:"size:64;not null" json:"name"`
-	LogoURL   string    `gorm:"column:logo_url;type:text;not null;default:''" json:"logo_url"`
-	IsActive  bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Code          string    `gorm:"primaryKey;size:16" json:"code"`
+	Name          string    `gorm:"size:64;not null" json:"name"`
+	LogoURL       string    `gorm:"column:logo_url;type:text;not null;default:''" json:"logo_url"`
+	IsActive      bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
+	P2PEnabled    bool      `gorm:"column:p2p_enabled;not null;default:true" json:"p2p_enabled"`
+	P2CEnabled    bool      `gorm:"column:p2c_enabled;not null;default:true" json:"p2c_enabled"`
+	P2AEnabled    bool      `gorm:"column:p2a_enabled;not null;default:true" json:"p2a_enabled"`
+	MinAmount     float64   `gorm:"column:min_amount;not null;default:10" json:"min_amount"`
+	MaxAmount     float64   `gorm:"column:max_amount;not null;default:25000" json:"max_amount"`
+	DailyLimit    float64   `gorm:"column:daily_limit;not null;default:200000" json:"daily_limit"`
+	P2PMinAmount  float64   `gorm:"column:p2p_min_amount;not null;default:10" json:"p2p_min_amount"`
+	P2PMaxAmount  float64   `gorm:"column:p2p_max_amount;not null;default:25000" json:"p2p_max_amount"`
+	P2PDailyLimit float64   `gorm:"column:p2p_daily_limit;not null;default:200000" json:"p2p_daily_limit"`
+	P2CMinAmount  float64   `gorm:"column:p2c_min_amount;not null;default:10" json:"p2c_min_amount"`
+	P2CMaxAmount  float64   `gorm:"column:p2c_max_amount;not null;default:25000" json:"p2c_max_amount"`
+	P2CDailyLimit float64   `gorm:"column:p2c_daily_limit;not null;default:200000" json:"p2c_daily_limit"`
+	P2AMinAmount  float64   `gorm:"column:p2a_min_amount;not null;default:10" json:"p2a_min_amount"`
+	P2AMaxAmount  float64   `gorm:"column:p2a_max_amount;not null;default:25000" json:"p2a_max_amount"`
+	P2ADailyLimit float64   `gorm:"column:p2a_daily_limit;not null;default:200000" json:"p2a_daily_limit"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 func (MFSProviderSetting) TableName() string { return "mfs_providers" }
+
+func normalizeLimitTriple(minV, maxV, dailyV, fbMin, fbMax, fbDaily float64) (float64, float64, float64) {
+	if minV <= 0 {
+		minV = fbMin
+	}
+	if maxV <= 0 {
+		maxV = fbMax
+	}
+	if dailyV <= 0 {
+		dailyV = fbDaily
+	}
+	return minV, maxV, dailyV
+}
+
+// ChannelDefaultLimits returns the per-SIM default (min, max, daily) for the given account type.
+func (p MFSProviderSetting) ChannelDefaultLimits(accountType string) (float64, float64, float64) {
+	fbMin, fbMax, fbDaily := normalizeLimitTriple(p.MinAmount, p.MaxAmount, p.DailyLimit, 10, 25000, 200000)
+	switch strings.ToLower(strings.TrimSpace(accountType)) {
+	case MFSTypeP2C:
+		return normalizeLimitTriple(p.P2CMinAmount, p.P2CMaxAmount, p.P2CDailyLimit, fbMin, fbMax, fbDaily)
+	case MFSTypeP2A:
+		return normalizeLimitTriple(p.P2AMinAmount, p.P2AMaxAmount, p.P2ADailyLimit, fbMin, fbMax, fbDaily)
+	default:
+		return normalizeLimitTriple(p.P2PMinAmount, p.P2PMaxAmount, p.P2PDailyLimit, fbMin, fbMax, fbDaily)
+	}
+}
 
 func ListMFSProviders(ctx context.Context, db *gorm.DB) ([]MFSProviderSetting, error) {
 	rows := []MFSProviderSetting{}
@@ -65,24 +120,50 @@ func ListMFSProviders(ctx context.Context, db *gorm.DB) ([]MFSProviderSetting, e
 	return rows, nil
 }
 
-func UpsertMFSProvider(ctx context.Context, db *gorm.DB, code, name, logoURL string, isActive bool) (*MFSProviderSetting, error) {
+func UpsertMFSProvider(ctx context.Context, db *gorm.DB, code, name, logoURL string, isActive, p2pEnabled, p2cEnabled, p2aEnabled bool, minAmount, maxAmount, dailyLimit float64, ch MFSChannelLimits) (*MFSProviderSetting, error) {
 	code = strings.ToLower(strings.TrimSpace(code))
 	name = strings.TrimSpace(name)
 	if code == "" || name == "" {
 		return nil, ErrInvalidMFS
 	}
+	minAmount, maxAmount, dailyLimit = normalizeLimitTriple(minAmount, maxAmount, dailyLimit, 10, 25000, 200000)
+	p2pMin, p2pMax, p2pDaily := normalizeLimitTriple(ch.P2PMinAmount, ch.P2PMaxAmount, ch.P2PDailyLimit, minAmount, maxAmount, dailyLimit)
+	p2cMin, p2cMax, p2cDaily := normalizeLimitTriple(ch.P2CMinAmount, ch.P2CMaxAmount, ch.P2CDailyLimit, minAmount, maxAmount, dailyLimit)
+	p2aMin, p2aMax, p2aDaily := normalizeLimitTriple(ch.P2AMinAmount, ch.P2AMaxAmount, ch.P2ADailyLimit, minAmount, maxAmount, dailyLimit)
+
 	row := MFSProviderSetting{
-		Code:      code,
-		Name:      name,
-		LogoURL:   strings.TrimSpace(logoURL),
-		IsActive:  isActive,
-		UpdatedAt: time.Now(),
+		Code:          code,
+		Name:          name,
+		LogoURL:       strings.TrimSpace(logoURL),
+		IsActive:      isActive,
+		P2PEnabled:    p2pEnabled,
+		P2CEnabled:    p2cEnabled,
+		P2AEnabled:    p2aEnabled,
+		MinAmount:     p2pMin,
+		MaxAmount:     p2pMax,
+		DailyLimit:    p2pDaily,
+		P2PMinAmount:  p2pMin,
+		P2PMaxAmount:  p2pMax,
+		P2PDailyLimit: p2pDaily,
+		P2CMinAmount:  p2cMin,
+		P2CMaxAmount:  p2cMax,
+		P2CDailyLimit: p2cDaily,
+		P2AMinAmount:  p2aMin,
+		P2AMaxAmount:  p2aMax,
+		P2ADailyLimit: p2aDaily,
+		UpdatedAt:     time.Now(),
 	}
 	if err := db.WithContext(ctx).Save(&row).Error; err != nil {
 		return nil, err
 	}
 	return &row, nil
 }
+
+const (
+	MFSStatusPending  = "pending"
+	MFSStatusApproved = "approved"
+	MFSStatusRejected = "rejected"
+)
 
 // MFSAccount is a mobile-money cash point owned by an agent or partner.
 type MFSAccount struct {
@@ -92,7 +173,11 @@ type MFSAccount struct {
 	AccountType string    `gorm:"column:account_type;size:16;not null;default:'p2p'" json:"account_type"`
 	Number      string    `gorm:"size:24;uniqueIndex;not null" json:"number"`
 	Label       string    `gorm:"size:64;not null;default:''" json:"label"`
+	Status      string    `gorm:"size:16;not null;default:'approved'" json:"status"`
 	IsActive    bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
+	MinAmount   float64   `gorm:"column:min_amount;not null;default:10" json:"min_amount"`
+	MaxAmount   float64   `gorm:"column:max_amount;not null;default:25000" json:"max_amount"`
+	DailyLimit  float64   `gorm:"column:daily_limit;not null;default:200000" json:"daily_limit"`
 	CreatedAt   time.Time `json:"created_at"`
 
 	// display-only
@@ -104,15 +189,44 @@ type MFSAccount struct {
 
 func (MFSAccount) TableName() string { return "mfs_accounts" }
 
+// NormalizeMFSNumber strips whitespace/dashes and normalizes +880/880 prefixes
+// so equivalent phone formats map to one canonical number.
+func NormalizeMFSNumber(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	digits := b.String()
+	if strings.HasPrefix(digits, "880") && len(digits) == 13 {
+		digits = "0" + digits[3:]
+	}
+	return digits
+}
+
+var (
+	reBDMobile11 = regexp.MustCompile(`^01[3-9]\d{8}$`)
+	reRocketNum  = regexp.MustCompile(`^01[3-9]\d{8,9}$`)
+)
+
+// IsValidMFSNumber checks Bangladeshi mobile wallet format (11 digits for bKash/Nagad, 11-12 for Rocket).
+func IsValidMFSNumber(provider, normalized string) bool {
+	if provider == "rocket" {
+		return reRocketNum.MatchString(normalized)
+	}
+	return reBDMobile11.MatchString(normalized)
+}
+
 // CreateMFSAccount registers a new cash point for an agent or partner.
-func CreateMFSAccount(ctx context.Context, db *gorm.DB, userID int64, provider, accountType, number, label string) (*MFSAccount, error) {
+func CreateMFSAccount(ctx context.Context, db *gorm.DB, userID int64, provider, accountType, number, label string, autoApprove bool, minAmount, maxAmount, dailyLimit *float64) (*MFSAccount, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	accountType = strings.ToLower(strings.TrimSpace(accountType))
 	if accountType == "" {
 		accountType = MFSTypeP2P
 	}
-	number = strings.TrimSpace(number)
-	if !IsValidMFSProvider(provider) || !IsValidMFSType(accountType) || number == "" {
+	number = NormalizeMFSNumber(number)
+	if !IsValidMFSProvider(provider) || !IsValidMFSType(accountType) || !IsValidMFSNumber(provider, number) {
 		return nil, ErrInvalidMFS
 	}
 
@@ -128,14 +242,50 @@ func CreateMFSAccount(ctx context.Context, db *gorm.DB, userID int64, provider, 
 	}
 
 	var existing int64
-	if err := db.WithContext(ctx).Model(&MFSAccount{}).Where("number = ?", number).Count(&existing).Error; err != nil {
+	if err := db.WithContext(ctx).
+		Model(&MFSAccount{}).
+		Where("number = ? OR regexp_replace(regexp_replace(number, '[^0-9]', '', 'g'), '^880', '0') = ?", number, number).
+		Count(&existing).Error; err != nil {
 		return nil, err
 	}
 	if existing > 0 {
 		return nil, ErrDuplicateMFS
 	}
 
-	acc := MFSAccount{UserID: userID, Provider: provider, AccountType: accountType, Number: number, Label: label, IsActive: true}
+	status := MFSStatusPending
+	isActive := false
+	if autoApprove {
+		status = MFSStatusApproved
+		isActive = true
+	}
+
+	minVal, maxVal, dailyVal := 10.0, 25000.0, 200000.0
+	var prov MFSProviderSetting
+	if err := db.WithContext(ctx).Where("code = ?", provider).First(&prov).Error; err == nil {
+		minVal, maxVal, dailyVal = prov.ChannelDefaultLimits(accountType)
+	}
+	if minAmount != nil && *minAmount >= 0 {
+		minVal = *minAmount
+	}
+	if maxAmount != nil && *maxAmount > 0 {
+		maxVal = *maxAmount
+	}
+	if dailyLimit != nil && *dailyLimit > 0 {
+		dailyVal = *dailyLimit
+	}
+
+	acc := MFSAccount{
+		UserID:      userID,
+		Provider:    provider,
+		AccountType: accountType,
+		Number:      number,
+		Label:       label,
+		Status:      status,
+		IsActive:    isActive,
+		MinAmount:   minVal,
+		MaxAmount:   maxVal,
+		DailyLimit:  dailyVal,
+	}
 	if err := db.WithContext(ctx).Create(&acc).Error; err != nil {
 		return nil, err
 	}
@@ -162,7 +312,11 @@ func ListAllMFSAccounts(ctx context.Context, db *gorm.DB, provider string, partn
 		AccountType      string    `gorm:"column:account_type"`
 		Number           string    `gorm:"column:number"`
 		Label            string    `gorm:"column:label"`
+		Status           string    `gorm:"column:status"`
 		IsActive         bool      `gorm:"column:is_active"`
+		MinAmount        float64   `gorm:"column:min_amount"`
+		MaxAmount        float64   `gorm:"column:max_amount"`
+		DailyLimit       float64   `gorm:"column:daily_limit"`
 		CreatedAt        time.Time `gorm:"column:created_at"`
 		OwnerName        string    `gorm:"column:owner_name"`
 		OwnerRole        string    `gorm:"column:owner_role"`
@@ -175,7 +329,9 @@ func ListAllMFSAccounts(ctx context.Context, db *gorm.DB, provider string, partn
 		Joins("JOIN users u ON u.id = m.user_id").
 		Joins("LEFT JOIN users p ON p.id = u.partner_id").
 		Select(`
-			m.id, m.user_id, m.provider, m.account_type, m.number, m.label, m.is_active, m.created_at,
+			m.id, m.user_id, m.provider, m.account_type, m.number, m.label, m.status, m.is_active,
+			m.min_amount::float8 AS min_amount, m.max_amount::float8 AS max_amount, m.daily_limit::float8 AS daily_limit,
+			m.created_at,
 			u.name AS owner_name, u.role AS owner_role, u.balance::float8 AS owner_balance,
 			p.name AS owner_partner_name
 		`).
@@ -202,7 +358,11 @@ func ListAllMFSAccounts(ctx context.Context, db *gorm.DB, provider string, partn
 			AccountType:      r.AccountType,
 			Number:           r.Number,
 			Label:            r.Label,
+			Status:           r.Status,
 			IsActive:         r.IsActive,
+			MinAmount:        r.MinAmount,
+			MaxAmount:        r.MaxAmount,
+			DailyLimit:       r.DailyLimit,
 			CreatedAt:        r.CreatedAt,
 			OwnerName:        r.OwnerName,
 			OwnerRole:        r.OwnerRole,
@@ -213,9 +373,36 @@ func ListAllMFSAccounts(ctx context.Context, db *gorm.DB, provider string, partn
 	return out, nil
 }
 
-// SetMFSActive toggles a cash point on or off.
-func SetMFSActive(ctx context.Context, db *gorm.DB, id int64, active bool) (*MFSAccount, error) {
-	res := db.WithContext(ctx).Model(&MFSAccount{}).Where("id = ?", id).Update("is_active", active)
+// SetMFSStatus updates a cash point's active flag and optional approval status.
+func SetMFSStatus(ctx context.Context, db *gorm.DB, id int64, active bool, status string) (*MFSAccount, error) {
+	updates := map[string]any{"is_active": active}
+	if status != "" {
+		updates["status"] = status
+	}
+	res := db.WithContext(ctx).Model(&MFSAccount{}).Where("id = ?", id).Updates(updates)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, ErrMFSNotFound
+	}
+	var acc MFSAccount
+	if err := db.WithContext(ctx).First(&acc, id).Error; err != nil {
+		return nil, err
+	}
+	return &acc, nil
+}
+
+// UpdateMFSLimits updates min/max/daily transaction limits for an MFS account.
+func UpdateMFSLimits(ctx context.Context, db *gorm.DB, id int64, minAmount, maxAmount, dailyLimit float64) (*MFSAccount, error) {
+	if minAmount < 0 || maxAmount <= 0 || dailyLimit <= 0 {
+		return nil, ErrInvalidMFS
+	}
+	res := db.WithContext(ctx).Model(&MFSAccount{}).Where("id = ?", id).Updates(map[string]any{
+		"min_amount":  minAmount,
+		"max_amount":  maxAmount,
+		"daily_limit": dailyLimit,
+	})
 	if res.Error != nil {
 		return nil, res.Error
 	}
@@ -236,16 +423,18 @@ func DeleteMFSAccount(ctx context.Context, db *gorm.DB, id int64) error {
 
 // FindMFSByNumber resolves an active cash point and its owner by number.
 func FindMFSByNumber(ctx context.Context, db *gorm.DB, number string) (*MFSAccount, *User, error) {
-	number = strings.TrimSpace(number)
+	norm := NormalizeMFSNumber(number)
 	var acc MFSAccount
-	err := db.WithContext(ctx).Where("number = ?", number).First(&acc).Error
+	err := db.WithContext(ctx).
+		Where("number = ? OR regexp_replace(regexp_replace(number, '[^0-9]', '', 'g'), '^880', '0') = ?", strings.TrimSpace(number), norm).
+		First(&acc).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil, ErrMFSNotFound
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	if !acc.IsActive {
+	if !acc.IsActive || (acc.Status != "" && acc.Status != MFSStatusApproved) {
 		return nil, nil, ErrMFSInactive
 	}
 	owner, err := FindUserByID(ctx, db, acc.UserID)

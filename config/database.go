@@ -90,6 +90,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		&models.Role{},
 		&models.Permission{},
 		&models.User{},
+		&models.PasswordResetToken{},
 		&models.RolePermission{},
 		&models.BalanceTransaction{},
 		&models.MFSAccount{},
@@ -97,6 +98,13 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		&models.RoleCharge{},
 		&models.RoleMFSCharge{},
 		&models.UserMFSCharge{},
+		&models.PlatformSetting{},
+		&models.BlockedIP{},
+		&models.Notice{},
+		&models.UserNotification{},
+		&models.Aggregator{},
+		&models.DeveloperConfig{},
+		&models.PaymentSession{},
 	); err != nil {
 		return fmt.Errorf("auto migrate: %w", err)
 	}
@@ -119,6 +127,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		{Name: "users:read", Description: "View all users"},
 		{Name: "users:create", Description: "Create users of any role"},
 		{Name: "users:update", Description: "Update user status and assignments"},
+		{Name: "users:delete", Description: "Permanently delete user accounts"},
 		{Name: "roles:read", Description: "View roles and permission matrix"},
 		{Name: "roles:manage", Description: "Modify role permissions"},
 		{Name: "agents:read", Description: "View agents under own partner"},
@@ -137,6 +146,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 	// --- Ensure newer permissions are granted on already-seeded databases ---
 	ensure := []models.RolePermission{
 		{RoleName: "admin", PermissionName: "balance:manage"},
+		{RoleName: "admin", PermissionName: "users:delete"},
 		{RoleName: "admin", PermissionName: "transactions:approve"},
 		{RoleName: "admin", PermissionName: "transactions:create"},
 		{RoleName: "merchant", PermissionName: "transactions:create"},
@@ -161,7 +171,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 	if rpCount <= int64(len(ensure)) {
 		mapping := map[string][]string{
 			"admin": {
-				"dashboard:view", "users:read", "users:create", "users:update",
+				"dashboard:view", "users:read", "users:create", "users:update", "users:delete",
 				"roles:read", "roles:manage", "agents:read", "agents:manage",
 				"merchants:read", "transactions:read", "balance:manage",
 				"transactions:create", "transactions:approve", "balance:transfer",
@@ -183,9 +193,9 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 
 	// --- Default MFS providers ---
 	defaultProviders := []models.MFSProviderSetting{
-		{Code: "bkash", Name: "bKash", IsActive: true},
-		{Code: "nagad", Name: "Nagad", IsActive: true},
-		{Code: "rocket", Name: "Rocket", IsActive: true},
+		{Code: "bkash", Name: "bKash", IsActive: true, P2PEnabled: true, P2CEnabled: true, P2AEnabled: true},
+		{Code: "nagad", Name: "Nagad", IsActive: true, P2PEnabled: true, P2CEnabled: true, P2AEnabled: true},
+		{Code: "rocket", Name: "Rocket", IsActive: true, P2PEnabled: true, P2CEnabled: true, P2AEnabled: true},
 	}
 	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultProviders).Error; err != nil {
 		return fmt.Errorf("seed mfs providers: %w", err)
