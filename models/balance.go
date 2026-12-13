@@ -102,10 +102,12 @@ type BalanceTransaction struct {
 	IdempotencyKey *string `gorm:"column:idempotency_key;uniqueIndex"`
 
 	// The MFS cash point the money routed through.
-	MFSAccountID *int64 `gorm:"column:mfs_account_id"`
-	MFSNumber    string `gorm:"column:mfs_number;size:24;not null;default:''"`
-	MFSProvider  string `gorm:"column:mfs_provider;size:16;not null;default:''"`
-	MFSType      string `gorm:"column:mfs_type;size:16;not null;default:''"`
+	MFSAccountID   *int64 `gorm:"column:mfs_account_id"`
+	MFSNumber      string `gorm:"column:mfs_number;size:24;not null;default:''"`
+	MFSProvider    string `gorm:"column:mfs_provider;size:16;not null;default:''"`
+	MFSType        string `gorm:"column:mfs_type;size:16;not null;default:''"`
+	AggregatorCode string `gorm:"column:aggregator_code;size:48;not null;default:''"`
+	UpstreamTrxID  string `gorm:"column:upstream_trxid;size:80;index;not null;default:''"`
 
 	CreatedAt time.Time `gorm:"index:idx_bt_user_id_desc,priority:2,sort:desc;index:idx_bt_queue,priority:3,sort:desc"`
 }

@@ -103,6 +103,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		&models.Notice{},
 		&models.UserNotification{},
 		&models.Aggregator{},
+		&models.UpstreamErrorLog{},
 		&models.DeveloperConfig{},
 		&models.PaymentSession{},
 	); err != nil {

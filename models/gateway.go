@@ -14,6 +14,8 @@ type Aggregator struct {
 	Name          string    `gorm:"size:80;not null" json:"name"`
 	Code          string    `gorm:"size:48;not null" json:"code"`
 	BaseURL       string    `gorm:"column:base_url;type:text;not null" json:"base_url"`
+	MemberID      string    `gorm:"column:member_id;size:80;not null;default:''" json:"member_id"`
+	SimNumber     string    `gorm:"column:sim_number;size:32;not null;default:''" json:"sim_number"`
 	APIKey        string    `gorm:"column:api_key;type:text;not null;default:''" json:"api_key"`
 	APISecret     string    `gorm:"column:api_secret;type:text;not null;default:''" json:"api_secret"`
 	WebhookSecret string    `gorm:"column:webhook_secret;type:text;not null;default:''" json:"webhook_secret"`
@@ -25,6 +27,23 @@ type Aggregator struct {
 }
 
 func (Aggregator) TableName() string { return "gateway_aggregators" }
+
+// UpstreamErrorLog records failed upstream aggregator API calls for debugging.
+type UpstreamErrorLog struct {
+	ID             int64     `gorm:"primaryKey" json:"id"`
+	AggregatorCode string    `gorm:"size:48;index;not null;default:''" json:"aggregator_code"`
+	Action         string    `gorm:"size:64;index;not null;default:''" json:"action"`
+	Method         string    `gorm:"size:12;not null;default:''" json:"method"`
+	URL            string    `gorm:"type:text;not null;default:''" json:"url"`
+	HTTPStatus     int       `gorm:"column:http_status;not null;default:0" json:"http_status"`
+	SourceIP       string    `gorm:"column:source_ip;size:64;not null;default:''" json:"source_ip"`
+	ErrorMessage   string    `gorm:"column:error_message;type:text;not null;default:''" json:"error_message"`
+	RequestBody    string    `gorm:"column:request_body;type:text;not null;default:''" json:"request_body"`
+	ResponseBody   string    `gorm:"column:response_body;type:text;not null;default:''" json:"response_body"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+func (UpstreamErrorLog) TableName() string { return "upstream_error_logs" }
 
 func (a *Aggregator) AfterFind(tx *gorm.DB) error {
 	if a.ChannelsJSON != "" {

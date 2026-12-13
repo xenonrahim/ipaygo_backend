@@ -98,6 +98,8 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.PATCH("/users/:id", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateUser)
 			protected.PATCH("/users/:id/status", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateStatus)
 			protected.PATCH("/users/:id/kyc", middleware.RequireAnyPermission("users:update"), userCtrl.ReviewKYC)
+			protected.GET("/users/:id/upstream", middleware.RequireAnyPermission("roles:manage", "balance:manage"), userCtrl.GetUserUpstream)
+			protected.POST("/users/:id/sync-upstream", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.SyncUserUpstream)
 			protected.DELETE("/users/:id", middleware.RequireAnyPermission("users:delete"), userCtrl.DeleteUser)
 			protected.GET("/partners/:id/agents", middleware.RequireAnyPermission("users:read", "agents:read"), userCtrl.ListPartnerAgents)
 
@@ -160,6 +162,10 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.POST("/gateway/aggregators", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.CreateAggregator)
 			protected.PATCH("/gateway/aggregators/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.UpdateAggregator)
 			protected.DELETE("/gateway/aggregators/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.DeleteAggregator)
+			protected.POST("/gateway/aggregators/:id/test", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.TestAggregator)
+			protected.GET("/gateway/error-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ListUpstreamErrorLogs)
+			protected.DELETE("/gateway/error-logs/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.DeleteUpstreamErrorLog)
+			protected.DELETE("/gateway/error-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ClearUpstreamErrorLogs)
 			protected.PUT("/gateway/routing", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.SaveGatewayRouting)
 			protected.PUT("/brand-settings", middleware.RequireAnyPermission("roles:manage", "balance:manage"), brandCtrl.SaveBrandSettings)
 

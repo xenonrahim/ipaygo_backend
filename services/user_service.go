@@ -71,15 +71,16 @@ func (s *UserService) CreateUser(ctx context.Context, actor *models.User, input 
 		pid := actor.ID
 		partnerID = &pid
 	} else if input.Role == models.RoleAgent {
-		if partnerID == nil {
-			return nil, NewError(http.StatusBadRequest, "partner_id is required when creating an agent")
-		}
-		partner, err := models.FindUserByID(ctx, s.DB, *partnerID)
-		if err != nil {
-			return nil, WrapError(http.StatusInternalServerError, "failed to validate partner", err)
-		}
-		if partner == nil || partner.Role != models.RolePartner {
-			return nil, NewError(http.StatusBadRequest, "partner_id must reference a valid partner")
+		if partnerID != nil && *partnerID > 0 {
+			partner, err := models.FindUserByID(ctx, s.DB, *partnerID)
+			if err != nil {
+				return nil, WrapError(http.StatusInternalServerError, "failed to validate partner", err)
+			}
+			if partner == nil || partner.Role != models.RolePartner {
+				return nil, NewError(http.StatusBadRequest, "partner_id must reference a valid partner")
+			}
+		} else {
+			partnerID = nil
 		}
 	} else {
 		partnerID = nil
@@ -248,17 +249,18 @@ func (s *UserService) UpdateUser(ctx context.Context, actor *models.User, target
 		if input.PartnerID != nil {
 			partnerID = input.PartnerID
 		}
-		if partnerID == nil {
-			return nil, NewError(http.StatusBadRequest, "an agent must have a partner")
+		if partnerID != nil && *partnerID > 0 {
+			partner, err := models.FindUserByID(ctx, s.DB, *partnerID)
+			if err != nil {
+				return nil, WrapError(http.StatusInternalServerError, "failed to validate partner", err)
+			}
+			if partner == nil || partner.Role != models.RolePartner {
+				return nil, NewError(http.StatusBadRequest, "partner_id must reference a valid partner")
+			}
+			fields["partner_id"] = *partnerID
+		} else {
+			fields["partner_id"] = nil
 		}
-		partner, err := models.FindUserByID(ctx, s.DB, *partnerID)
-		if err != nil {
-			return nil, WrapError(http.StatusInternalServerError, "failed to validate partner", err)
-		}
-		if partner == nil || partner.Role != models.RolePartner {
-			return nil, NewError(http.StatusBadRequest, "partner_id must reference a valid partner")
-		}
-		fields["partner_id"] = *partnerID
 	} else if input.Role != nil || input.PartnerID != nil {
 		fields["partner_id"] = nil
 	}

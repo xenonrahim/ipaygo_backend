@@ -1,0 +1,212 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"backend/models"
+
+	"gorm.io/gorm"
+)
+
+// FindPrimaryActiveAggregator returns the highest-priority active aggregator
+// that has base URL and admin credentials configured.
+func FindPrimaryActiveAggregator(ctx context.Context, db *gorm.DB) (*models.Aggregator, error) {
+	var agg models.Aggregator
+	err := db.WithContext(ctx).
+		Where("active = ? AND base_url <> '' AND member_id <> '' AND api_secret <> '' AND api_key <> ''", true).
+		Order("CASE WHEN priority = 'primary' THEN 0 WHEN priority = 'backup' THEN 1 ELSE 2 END, id DESC").
+		First(&agg).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &agg, nil
+}
+
+// ProvisionUpstreamAgent creates a matching member account on the active upstream
+// aggregator panel via POST /api/gateway/create_user and stores the returned
+// one-time credentials on the local agent user record.
+func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User, rawPassword string) {
+	if db == nil || user == nil || user.Role != models.RoleAgent {
+		return
+	}
+
+	agg, err := FindPrimaryActiveAggregator(ctx, db)
+	if err != nil {
+		log.Printf("[aggregator] lookup failed while provisioning agent %d: %v", user.ID, err)
+		return
+	}
+	if agg == nil {
+		return
+	}
+
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"password":            rawPassword,
+		"name":                user.Name,
+		"service_fee_percent": 0,
+		"service_fee_flat":    0,
+	})
+	redactedReq, _ := json.Marshal(map[string]any{
+		"password":            "***",
+		"name":                user.Name,
+		"service_fee_percent": 0,
+		"service_fee_flat":    0,
+	})
+
+	endpoint := strings.TrimRight(agg.BaseURL, "/") + "/api/gateway/create_user"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		msg := fmt.Sprintf("invalid aggregator URL: %v", err)
+		saveUpstreamSyncError(ctx, db, user, msg)
+		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, 0, msg, string(redactedReq), "")
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("member-id", agg.MemberID)
+	req.Header.Set("access-key", agg.APISecret)
+	req.Header.Set("public-key", agg.APIKey)
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[aggregator] create_user network error for agent=%d: %v", user.ID, err)
+		msg := "upstream request failed: " + err.Error()
+		saveUpstreamSyncError(ctx, db, user, msg)
+		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, 0, msg, string(redactedReq), "")
+		return
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	rawStr := string(raw)
+	if len(rawStr) > 32768 {
+		rawStr = rawStr[:32768] + "\n...[truncated]"
+	}
+	var parsed struct {
+		Success   bool   `json:"success"`
+		Error     string `json:"error"`
+		MemberID  string `json:"member_id"`
+		Username  string `json:"username"`
+		AccessKey string `json:"access_key"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		msg := fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode)
+		log.Printf("[aggregator] create_user parse error for agent=%d: %s", user.ID, msg)
+		saveUpstreamSyncError(ctx, db, user, msg, rawStr)
+		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, string(redactedReq), rawStr)
+		return
+	}
+
+	if resp.StatusCode != http.StatusOK || !parsed.Success {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream rejected create_user (HTTP %d)", resp.StatusCode)
+		}
+		log.Printf("[aggregator] create_user failed for agent=%d: %s", user.ID, msg)
+		saveUpstreamSyncError(ctx, db, user, msg, rawStr)
+		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, string(redactedReq), rawStr)
+		return
+	}
+
+	updates := map[string]any{
+		"upstream_member_id":  parsed.MemberID,
+		"upstream_username":   parsed.Username,
+		"upstream_public_key": parsed.PublicKey,
+		"upstream_access_key": parsed.AccessKey,
+		"upstream_sync_error": "",
+		"upstream_response":   rawStr,
+	}
+	if err := db.WithContext(ctx).Model(&models.User{}).Where("id = ?", user.ID).Updates(updates).Error; err != nil {
+		log.Printf("[aggregator] failed to save upstream credentials for agent=%d: %v", user.ID, err)
+		return
+	}
+
+	user.UpstreamMemberID = parsed.MemberID
+	user.UpstreamUsername = parsed.Username
+	user.UpstreamPublicKey = parsed.PublicKey
+	user.UpstreamAccessKey = parsed.AccessKey
+	user.UpstreamSyncError = ""
+	user.UpstreamResponse = rawStr
+}
+
+func saveUpstreamSyncError(ctx context.Context, db *gorm.DB, user *models.User, msg string, rawResp ...string) {
+	user.UpstreamSyncError = msg
+	updates := map[string]any{"upstream_sync_error": msg}
+	if len(rawResp) > 0 {
+		user.UpstreamResponse = rawResp[0]
+		updates["upstream_response"] = rawResp[0]
+	}
+	_ = db.WithContext(ctx).Model(&models.User{}).Where("id = ?", user.ID).Updates(updates).Error
+}
+
+var (
+	outboundIPMu      sync.Mutex
+	cachedOutboundIP  string
+	cachedOutboundExp time.Time
+)
+
+func resolveOutboundIP() string {
+	outboundIPMu.Lock()
+	if cachedOutboundIP != "" && time.Now().Before(cachedOutboundExp) {
+		ip := cachedOutboundIP
+		outboundIPMu.Unlock()
+		return ip
+	}
+	outboundIPMu.Unlock()
+
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get("https://api.ipify.org")
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+	ip := strings.TrimSpace(string(raw))
+	if ip != "" {
+		outboundIPMu.Lock()
+		cachedOutboundIP = ip
+		cachedOutboundExp = time.Now().Add(5 * time.Minute)
+		outboundIPMu.Unlock()
+	}
+	return ip
+}
+
+// RecordUpstreamError stores a failed upstream aggregator call for admin inspection.
+func RecordUpstreamError(ctx context.Context, db *gorm.DB, aggCode, action, method, url string, httpStatus int, errMsg, reqBody, respBody string) {
+	if db == nil {
+		return
+	}
+	const maxLen = 32768
+	if len(respBody) > maxLen {
+		respBody = respBody[:maxLen] + "\n...[truncated]"
+	}
+	if len(reqBody) > maxLen {
+		reqBody = reqBody[:maxLen] + "\n...[truncated]"
+	}
+	row := models.UpstreamErrorLog{
+		AggregatorCode: aggCode,
+		Action:         action,
+		Method:         method,
+		URL:            url,
+		HTTPStatus:     httpStatus,
+		SourceIP:       resolveOutboundIP(),
+		ErrorMessage:   errMsg,
+		RequestBody:    reqBody,
+		ResponseBody:   respBody,
+		CreatedAt:      time.Now(),
+	}
+	_ = db.WithContext(ctx).Create(&row).Error
+}

@@ -1,11 +1,15 @@
 package controllers
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"backend/middleware"
+	"backend/models"
 	"backend/services"
 	"backend/utils"
 
@@ -94,6 +98,10 @@ func (uc *UserController) CreateUser(c *gin.Context) {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})
 		return
+	}
+
+	if uc.DB != nil && user.Role == "agent" {
+		services.ProvisionUpstreamAgent(c.Request.Context(), uc.DB, user, req.Password)
 	}
 
 	if uc.DB != nil {
@@ -248,6 +256,92 @@ func (uc *UserController) ReviewKYC(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"user": updated})
+}
+
+// SyncUserUpstream retries creating an existing agent account on the active
+// upstream aggregator panel via POST /api/gateway/create_user.
+func (uc *UserController) SyncUserUpstream(c *gin.Context) {
+	if uc.DB == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database not configured"})
+		return
+	}
+	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+		return
+	}
+
+	user, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load user"})
+		return
+	}
+	if user == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	if user.Role != models.RoleAgent {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "only agent accounts can be synced to upstream panel"})
+		return
+	}
+	if user.UpstreamMemberID != "" {
+		c.JSON(http.StatusOK, gin.H{"user": user, "synced": true})
+		return
+	}
+
+	var req struct {
+		Password string `json:"password"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	pwd := strings.TrimSpace(req.Password)
+	if pwd == "" {
+		buf := make([]byte, 8)
+		_, _ = rand.Read(buf)
+		pwd = "Ag#" + hex.EncodeToString(buf)
+	}
+
+	services.ProvisionUpstreamAgent(c.Request.Context(), uc.DB, user, pwd)
+	c.JSON(http.StatusOK, gin.H{
+		"user":   user,
+		"synced": user.UpstreamMemberID != "",
+		"error":  user.UpstreamSyncError,
+	})
+}
+
+// GetUserUpstream returns the stored upstream aggregator provisioning response
+// and credentials for an agent account (admin-only).
+func (uc *UserController) GetUserUpstream(c *gin.Context) {
+	if uc.DB == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database not configured"})
+		return
+	}
+	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+		return
+	}
+
+	user, err := models.FindUserByID(c.Request.Context(), uc.DB, targetID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load user"})
+		return
+	}
+	if user == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"user_id":             user.ID,
+		"name":                user.Name,
+		"synced":              user.UpstreamMemberID != "",
+		"upstream_member_id":  user.UpstreamMemberID,
+		"upstream_username":   user.UpstreamUsername,
+		"upstream_public_key": user.UpstreamPublicKey,
+		"upstream_access_key": user.UpstreamAccessKey,
+		"upstream_sync_error": user.UpstreamSyncError,
+		"upstream_response":   user.UpstreamResponse,
+	})
 }
 
 func (uc *UserController) DeleteUser(c *gin.Context) {

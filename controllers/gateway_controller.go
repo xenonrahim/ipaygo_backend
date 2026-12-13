@@ -1,13 +1,17 @@
 package controllers
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"backend/models"
+	"backend/services"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -58,6 +62,8 @@ type aggregatorReq struct {
 	Name          string   `json:"name" binding:"required"`
 	Code          string   `json:"code" binding:"required"`
 	BaseURL       string   `json:"base_url" binding:"required"`
+	MemberID      string   `json:"member_id"`
+	SimNumber     string   `json:"sim_number"`
 	APIKey        string   `json:"api_key"`
 	APISecret     string   `json:"api_secret"`
 	WebhookSecret string   `json:"webhook_secret"`
@@ -91,6 +97,8 @@ func (gc *GatewayController) CreateAggregator(c *gin.Context) {
 		Name:          strings.TrimSpace(req.Name),
 		Code:          models.NormalizeCode(req.Code),
 		BaseURL:       strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"),
+		MemberID:      strings.TrimSpace(req.MemberID),
+		SimNumber:     strings.TrimSpace(req.SimNumber),
 		APIKey:        strings.TrimSpace(req.APIKey),
 		APISecret:     strings.TrimSpace(req.APISecret),
 		WebhookSecret: strings.TrimSpace(req.WebhookSecret),
@@ -124,6 +132,8 @@ func (gc *GatewayController) UpdateAggregator(c *gin.Context) {
 		Name          *string  `json:"name"`
 		Code          *string  `json:"code"`
 		BaseURL       *string  `json:"base_url"`
+		MemberID      *string  `json:"member_id"`
+		SimNumber     *string  `json:"sim_number"`
 		APIKey        *string  `json:"api_key"`
 		APISecret     *string  `json:"api_secret"`
 		WebhookSecret *string  `json:"webhook_secret"`
@@ -144,6 +154,12 @@ func (gc *GatewayController) UpdateAggregator(c *gin.Context) {
 	}
 	if body.BaseURL != nil {
 		existing.BaseURL = strings.TrimRight(strings.TrimSpace(*body.BaseURL), "/")
+	}
+	if body.MemberID != nil {
+		existing.MemberID = strings.TrimSpace(*body.MemberID)
+	}
+	if body.SimNumber != nil {
+		existing.SimNumber = strings.TrimSpace(*body.SimNumber)
 	}
 	if body.APIKey != nil {
 		existing.APIKey = strings.TrimSpace(*body.APIKey)
@@ -189,3 +205,182 @@ func (gc *GatewayController) DeleteAggregator(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
+
+type testAggregatorReq struct {
+	Method  string            `json:"method"`
+	Path    string            `json:"path" binding:"required"`
+	Headers map[string]string `json:"headers"`
+	Payload json.RawMessage   `json:"payload"`
+}
+
+// TestAggregator proxies an admin test call to the configured upstream aggregator.
+func (gc *GatewayController) TestAggregator(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregator id"})
+		return
+	}
+	var agg models.Aggregator
+	if err := gc.DB.WithContext(c.Request.Context()).First(&agg, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "aggregator not found"})
+		return
+	}
+
+	var req testAggregatorReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "path is required"})
+		return
+	}
+
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported HTTP method"})
+		return
+	}
+
+	path := strings.TrimSpace(req.Path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	targetURL := strings.TrimRight(agg.BaseURL, "/") + path
+
+	var bodyReader io.Reader
+	if len(req.Payload) > 0 && string(bytes.TrimSpace(req.Payload)) != "null" {
+		bodyReader = bytes.NewReader(req.Payload)
+	}
+
+	upReq, err := http.NewRequestWithContext(c.Request.Context(), method, targetURL, bodyReader)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid upstream url: " + err.Error()})
+		return
+	}
+	headerMap := map[string]string{
+		"Accept": "application/json, text/html, */*",
+	}
+	upReq.Header.Set("Accept", "application/json, text/html, */*")
+	if bodyReader != nil {
+		upReq.Header.Set("Content-Type", "application/json")
+		headerMap["Content-Type"] = "application/json"
+	}
+	if agg.MemberID != "" {
+		upReq.Header.Set("member-id", agg.MemberID)
+		headerMap["member-id"] = agg.MemberID
+	}
+	if agg.APISecret != "" {
+		upReq.Header.Set("access-key", agg.APISecret)
+		headerMap["access-key"] = agg.APISecret
+	}
+	if agg.APIKey != "" {
+		upReq.Header.Set("public-key", agg.APIKey)
+		headerMap["public-key"] = agg.APIKey
+	}
+	if agg.SimNumber != "" {
+		upReq.Header.Set("sim-number", agg.SimNumber)
+		headerMap["sim-number"] = agg.SimNumber
+	}
+	for k, v := range req.Headers {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			key := strings.TrimSpace(k)
+			val := strings.TrimSpace(v)
+			upReq.Header.Set(key, val)
+			headerMap[key] = val
+		}
+	}
+
+	var bodyStr string
+	if bodyReader != nil {
+		bodyStr = string(bytes.TrimSpace(req.Payload))
+	}
+	curlCmd := buildCurlCommand(method, targetURL, headerMap, bodyStr)
+
+	started := time.Now()
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(upReq)
+	durationMs := time.Since(started).Milliseconds()
+	if err != nil {
+		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, 0, "upstream request failed: "+err.Error(), string(req.Payload), "")
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error":       "upstream request failed: " + err.Error(),
+			"duration_ms": durationMs,
+			"curl":        curlCmd,
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 400 {
+		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, resp.StatusCode, "HTTP "+strconv.Itoa(resp.StatusCode), string(req.Payload), string(raw))
+	}
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		parsed = string(raw)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":           resp.StatusCode >= 200 && resp.StatusCode < 300,
+		"http_status":  resp.StatusCode,
+		"content_type": resp.Header.Get("Content-Type"),
+		"method":       method,
+		"url":          targetURL,
+		"duration_ms":  durationMs,
+		"curl":         curlCmd,
+		"response":     parsed,
+	})
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildCurlCommand(method, targetURL string, headers map[string]string, body string) string {
+	lines := []string{"curl -X " + method + " " + shellSingleQuote(targetURL)}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		lines = append(lines, "  -H "+shellSingleQuote(k+": "+headers[k]))
+	}
+	if body != "" {
+		lines = append(lines, "  -d "+shellSingleQuote(body))
+	}
+	return strings.Join(lines, " \\\n")
+}
+
+func (gc *GatewayController) ListUpstreamErrorLogs(c *gin.Context) {
+	var logs []models.UpstreamErrorLog
+	if err := gc.DB.WithContext(c.Request.Context()).Order("id DESC").Limit(100).Find(&logs).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load error logs"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"logs": logs})
+}
+
+func (gc *GatewayController) DeleteUpstreamErrorLog(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid log id"})
+		return
+	}
+	if err := gc.DB.WithContext(c.Request.Context()).Delete(&models.UpstreamErrorLog{}, id).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete error log"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (gc *GatewayController) ClearUpstreamErrorLogs(c *gin.Context) {
+	if err := gc.DB.WithContext(c.Request.Context()).Where("1 = 1").Delete(&models.UpstreamErrorLog{}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to clear error logs"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
