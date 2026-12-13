@@ -14,6 +14,7 @@ import (
 	"backend/services"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // Payment session statuses.
@@ -23,6 +24,7 @@ const (
 	sessCompleted = "completed"
 	sessFailed    = "failed"
 	sessPending   = "pending"
+	sessCancelled = "cancelled"
 )
 
 var trxIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{4,64}$`)
@@ -48,12 +50,14 @@ func (pc *PaymentController) claimTrxForSession(ctx context.Context, sess *model
 		return errTrxInvalid
 	}
 	now := time.Now()
-	res := pc.DB.WithContext(ctx).Model(&models.PaymentSession{}).
-		Where("id = ? AND status IN ?", sess.ID, []string{sessInitiated, sessFailed}).
-		Where(`NOT EXISTS (SELECT 1 FROM payment_sessions p2
+	q := pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
+		Where("id = ? AND status IN ?", sess.ID, []string{sessInitiated, sessFailed})
+	if !sess.TestMode {
+		q = q.Where(`NOT EXISTS (SELECT 1 FROM payment_sessions p2
 			WHERE UPPER(p2.trx_id) = UPPER(?) AND p2.id <> ? AND p2.status IN ?)`,
-			trxID, sess.ID, []string{sessVerifying, sessCompleted}).
-		Updates(map[string]any{"trx_id": trxID, "status": sessVerifying, "updated_at": now})
+			trxID, sess.ID, []string{sessVerifying, sessCompleted})
+	}
+	res := q.Updates(map[string]any{"trx_id": trxID, "status": sessVerifying, "updated_at": now})
 	if res.Error != nil {
 		// A unique-index violation means another session grabbed this TrxID first.
 		if strings.Contains(strings.ToLower(res.Error.Error()), "duplicate key") {
@@ -63,8 +67,16 @@ func (pc *PaymentController) claimTrxForSession(ctx context.Context, sess *model
 	}
 	if res.RowsAffected == 0 {
 		var cur models.PaymentSession
-		if err := pc.DB.WithContext(ctx).First(&cur, sess.ID).Error; err != nil {
-			return errSessNotFound
+		if sess.TestMode {
+			var sbx models.SandboxPaymentSession
+			if err := pc.DB.WithContext(ctx).First(&sbx, sess.ID).Error; err != nil {
+				return errSessNotFound
+			}
+			cur = sbx.ToPaymentSession()
+		} else {
+			if err := pc.DB.WithContext(ctx).First(&cur, sess.ID).Error; err != nil {
+				return errSessNotFound
+			}
 		}
 		*sess = cur
 		switch cur.Status {
@@ -111,12 +123,23 @@ func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
 	defer cancel()
 
 	if s.TestMode {
-		time.Sleep(1600 * time.Millisecond)
-		if s.TransactionID > 0 {
-			_, _, _ = models.CancelTransaction(ctx, pc.DB, s.TransactionID, s.MerchantID,
-				"Sandbox payment (TrxID "+s.TrxID+") — simulated, no real funds moved")
+		time.Sleep(3 * time.Second)
+		upperTrx := strings.ToUpper(strings.TrimSpace(s.TrxID))
+		if strings.Contains(upperTrx, "FAIL") || strings.Contains(upperTrx, "REJECT") {
+			pc.setSessionStatus(ctx, s, sessFailed)
+			return
 		}
-		pc.setSessionStatus(ctx, s, sessCompleted)
+		if upperTrx == "TRXSUCCESS" || strings.Contains(upperTrx, "SUCCESS") {
+			if s.MerchantID > 0 && s.Amount > 0 {
+				_ = pc.DB.WithContext(ctx).Model(&models.User{}).
+					Where("id = ?", s.MerchantID).
+					Update("sandbox_balance", gorm.Expr("sandbox_balance + ?", s.Amount)).Error
+			}
+			pc.setSessionStatus(ctx, s, sessCompleted)
+			return
+		}
+		// Any other TrxID in sandbox simulates an unconfirmed payment that stays pending.
+		pc.setSessionStatus(ctx, s, sessPending)
 		return
 	}
 
@@ -173,7 +196,7 @@ func (pc *PaymentController) flagForManualReview(ctx context.Context, s models.P
 }
 
 func (pc *PaymentController) setSessionStatus(ctx context.Context, s models.PaymentSession, status string) {
-	_ = pc.DB.WithContext(ctx).Model(&models.PaymentSession{}).Where("id = ?", s.ID).Updates(map[string]any{
+	_ = pc.DB.WithContext(ctx).Model(pc.sessionModel(s.TestMode)).Where("id = ?", s.ID).Updates(map[string]any{
 		"status":     status,
 		"updated_at": time.Now(),
 	}).Error
@@ -184,6 +207,8 @@ func (pc *PaymentController) setSessionStatus(ctx context.Context, s models.Paym
 		services.HitSuccessURL(s)
 	case sessFailed:
 		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "deposit.failed", h2hPaymentPayload(s), s.TestMode)
+	case sessCancelled:
+		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "payment.cancelled", h2hPaymentPayload(s), s.TestMode)
 	case sessPending:
 		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "payment.pending", h2hPaymentPayload(s), s.TestMode)
 	}
@@ -216,7 +241,7 @@ func (pc *PaymentController) expireIfTimedOut(ctx context.Context, sess *models.
 		return false
 	}
 	now := time.Now()
-	res := pc.DB.WithContext(ctx).Model(&models.PaymentSession{}).
+	res := pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
 		Where("id = ? AND status IN ?", sess.ID, []string{sessInitiated, sessVerifying, sessFailed}).
 		Updates(map[string]any{
 			"status":     sessPending,
@@ -243,9 +268,16 @@ func (pc *PaymentController) expireIfTimedOut(ctx context.Context, sess *models.
 		}
 		return true
 	}
-	var fresh models.PaymentSession
-	if err := pc.DB.WithContext(ctx).First(&fresh, sess.ID).Error; err == nil {
-		*sess = fresh
+	if sess.TestMode {
+		var sbx models.SandboxPaymentSession
+		if err := pc.DB.WithContext(ctx).First(&sbx, sess.ID).Error; err == nil {
+			*sess = sbx.ToPaymentSession()
+		}
+	} else {
+		var fresh models.PaymentSession
+		if err := pc.DB.WithContext(ctx).First(&fresh, sess.ID).Error; err == nil {
+			*sess = fresh
+		}
 	}
 	return sess.Status == sessPending
 }
@@ -274,6 +306,17 @@ func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
 				for i := range expired {
 					pc.expireIfTimedOut(ctx, &expired[i], now)
 				}
+				var expiredSandbox []models.SandboxPaymentSession
+				if sErr := pc.DB.WithContext(ctx).
+					Where("status IN ?", []string{sessInitiated, sessVerifying, sessFailed}).
+					Where("(expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at <= ?)", now, cutoff).
+					Limit(100).
+					Find(&expiredSandbox).Error; sErr == nil {
+					for i := range expiredSandbox {
+						conv := expiredSandbox[i].ToPaymentSession()
+						pc.expireIfTimedOut(ctx, &conv, now)
+					}
+				}
 			}
 		}
 	}()
@@ -288,6 +331,77 @@ func (pc *PaymentController) startTrxVerification(ctx context.Context, sess *mod
 	if sess.Status != sessVerifying {
 		return nil // already completed
 	}
+	if pc.Hub != nil {
+		pc.Hub.Broadcast(sess.Token, gin.H{"type": "status", "status": sessVerifying, "trx_id": sess.TrxID})
+		pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+	}
+	services.DispatchMerchantWebhook(pc.DB, sess.MerchantID, "payment.verifying", h2hPaymentPayload(*sess), sess.TestMode)
+	go pc.verifyAndSettle(*sess)
+	return nil
+}
+
+// updateAndVerifyH2HSession updates trx_id, amount, and/or from_number on any
+// non-completed H2H session (initiated, verifying/processing, failed, pending)
+// and re-runs verification.
+func (pc *PaymentController) updateAndVerifyH2HSession(ctx context.Context, sess *models.PaymentSession, trxID string, newAmount *float64, fromNumber string) error {
+	if sess.Status == sessCompleted {
+		return errors.New("payment is already completed and cannot be updated")
+	}
+	trxID = strings.TrimSpace(trxID)
+	if trxID == "" {
+		trxID = strings.TrimSpace(sess.TrxID)
+	}
+	if !trxIDPattern.MatchString(trxID) {
+		return errTrxInvalid
+	}
+
+	now := time.Now()
+	updates := map[string]any{
+		"trx_id":     trxID,
+		"status":     sessVerifying,
+		"updated_at": now,
+	}
+	if newAmount != nil {
+		updates["amount"] = *newAmount
+	}
+	if fn := strings.TrimSpace(fromNumber); fn != "" {
+		updates["from_number"] = fn
+	}
+
+	q := pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
+		Where("id = ? AND status <> ?", sess.ID, sessCompleted)
+	if !sess.TestMode {
+		q = q.Where(`NOT EXISTS (SELECT 1 FROM payment_sessions p2
+			WHERE UPPER(p2.trx_id) = UPPER(?) AND p2.id <> ? AND p2.status IN ?)`,
+			trxID, sess.ID, []string{sessVerifying, sessCompleted})
+	}
+	res := q.Updates(updates)
+	if res.Error != nil {
+		if strings.Contains(strings.ToLower(res.Error.Error()), "duplicate key") {
+			return errTrxUsed
+		}
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return errTrxUsed
+	}
+
+	if newAmount != nil && sess.TransactionID > 0 && !sess.TestMode {
+		_ = pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+			Where("id = ? AND status IN ?", sess.TransactionID, []string{models.StatusPending, models.StatusProcessing}).
+			Update("amount", *newAmount).Error
+	}
+
+	sess.TrxID = trxID
+	sess.Status = sessVerifying
+	sess.UpdatedAt = now
+	if newAmount != nil {
+		sess.Amount = *newAmount
+	}
+	if fn := strings.TrimSpace(fromNumber); fn != "" {
+		sess.FromNumber = fn
+	}
+
 	if pc.Hub != nil {
 		pc.Hub.Broadcast(sess.Token, gin.H{"type": "status", "status": sessVerifying, "trx_id": sess.TrxID})
 		pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})

@@ -67,10 +67,10 @@ type BalanceTransaction struct {
 	Reference string `gorm:"size:32;uniqueIndex"`
 
 	// Whose ledger this row belongs to, and which way the money went.
-	UserID int64  `gorm:"column:user_id;not null;index:idx_bt_user_id_desc,priority:1"`
-	Kind   string `gorm:"size:16;not null;default:'adjustment';index:idx_bt_queue,priority:2"`
+	UserID int64  `gorm:"column:user_id;not null;index:idx_bt_user_id_desc,priority:1;index:idx_bt_user_stats,priority:1"`
+	Kind   string `gorm:"size:16;not null;default:'adjustment';index:idx_bt_queue,priority:2;index:idx_bt_user_stats,priority:3"`
 	Type   string `gorm:"size:16;not null"` // credit | debit
-	Status string `gorm:"size:16;not null;default:'completed';index:idx_bt_queue,priority:1"`
+	Status string `gorm:"size:16;not null;default:'completed';index:idx_bt_queue,priority:1;index:idx_bt_user_stats,priority:2"`
 	Method string `gorm:"size:24;not null;default:'manual'"`
 
 	// Amounts. Amount is always positive; Type carries the direction.

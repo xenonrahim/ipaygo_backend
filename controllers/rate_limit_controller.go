@@ -19,7 +19,7 @@ type RateLimitController struct {
 	DB *gorm.DB
 }
 
-const defaultRateLimitsJSON = `{"enabled":true,"globalRpm":"120","windowSec":"60","burstLimit":"20","authLimit":"10","paymentLimit":"60","readLimit":"180","h2hLimit":"1200","action":"http_429","cooldownSec":"300","sendHeaders":true}`
+const defaultRateLimitsJSON = `{"enabled":true,"globalRpm":"120","windowSec":"60","burstLimit":"20","authLimit":"10","paymentLimit":"60","readLimit":"180","apiEnabled":true,"h2hLimit":"1200","apiWindowSec":"60","apiAction":"http_429","action":"http_429","cooldownSec":"300","sendHeaders":true}`
 
 func (rc *RateLimitController) GetRateLimits(c *gin.Context) {
 	raw, err := models.GetPlatformSetting(c.Request.Context(), rc.DB, "rate_limits", defaultRateLimitsJSON)
@@ -125,7 +125,9 @@ func (rc *RateLimitController) BlockIP(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to block IP"})
 		return
 	}
+	_ = rc.DB.WithContext(c.Request.Context()).Where("ip = ?", ip).Delete(&models.WhitelistedIP{}).Error
 	middleware.InvalidateBlockedIPCache()
+	middleware.InvalidateWhitelistedIPCache()
 	c.JSON(http.StatusOK, gin.H{"blocked_ip": row})
 }
 
@@ -153,13 +155,103 @@ func (rc *RateLimitController) UnblockIP(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	if err := rc.DB.WithContext(c.Request.Context()).Delete(&models.BlockedIP{}, id).Error; err != nil {
+	ctx := c.Request.Context()
+	permanent := c.Query("permanent") == "true"
+	if permanent {
+		var blocked models.BlockedIP
+		if err := rc.DB.WithContext(ctx).First(&blocked, id).Error; err == nil && blocked.IP != "" {
+			wl := models.WhitelistedIP{
+				IP:        blocked.IP,
+				Note:      "Permanently unblocked by admin",
+				CreatedBy: c.GetString("userName"),
+				CreatedAt: time.Now(),
+			}
+			_ = rc.DB.WithContext(ctx).
+				Clauses(clause.OnConflict{
+					Columns: []clause.Column{{Name: "ip"}},
+					DoUpdates: clause.Assignments(map[string]any{
+						"note":       wl.Note,
+						"created_by": wl.CreatedBy,
+						"created_at": wl.CreatedAt,
+					}),
+				}).
+				Create(&wl).Error
+		}
+	}
+	if err := rc.DB.WithContext(ctx).Delete(&models.BlockedIP{}, id).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to unblock IP"})
 		return
 	}
 	middleware.InvalidateBlockedIPCache()
+	if permanent {
+		middleware.InvalidateWhitelistedIPCache()
+	}
 	middleware.ResetRateLimitCounters()
-	c.JSON(http.StatusOK, gin.H{"unblocked": true})
+	c.JSON(http.StatusOK, gin.H{"unblocked": true, "permanent": permanent})
+}
+
+func (rc *RateLimitController) ListWhitelistedIPs(c *gin.Context) {
+	rows := []models.WhitelistedIP{}
+	if err := rc.DB.WithContext(c.Request.Context()).Order("created_at DESC").Find(&rows).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load whitelisted IPs"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"whitelisted_ips": rows})
+}
+
+func (rc *RateLimitController) WhitelistIP(c *gin.Context) {
+	var req struct {
+		IP   string `json:"ip" binding:"required"`
+		Note string `json:"note"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.IP) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ip is required"})
+		return
+	}
+	ip := strings.TrimSpace(req.IP)
+	note := strings.TrimSpace(req.Note)
+	if note == "" {
+		note = "Permanently whitelisted by admin"
+	}
+	row := models.WhitelistedIP{
+		IP:        ip,
+		Note:      note,
+		CreatedBy: c.GetString("userName"),
+		CreatedAt: time.Now(),
+	}
+	ctx := c.Request.Context()
+	if err := rc.DB.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "ip"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"note":       row.Note,
+				"created_by": row.CreatedBy,
+				"created_at": row.CreatedAt,
+			}),
+		}).
+		Create(&row).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to whitelist IP"})
+		return
+	}
+	_ = rc.DB.WithContext(ctx).Where("ip = ?", ip).Delete(&models.BlockedIP{}).Error
+	middleware.InvalidateWhitelistedIPCache()
+	middleware.InvalidateBlockedIPCache()
+	middleware.ResetRateLimitCounters()
+	c.JSON(http.StatusOK, gin.H{"whitelisted_ip": row})
+}
+
+func (rc *RateLimitController) RemoveWhitelistedIP(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	if err := rc.DB.WithContext(c.Request.Context()).Delete(&models.WhitelistedIP{}, id).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to remove whitelisted IP"})
+		return
+	}
+	middleware.InvalidateWhitelistedIPCache()
+	c.JSON(http.StatusOK, gin.H{"removed": true})
 }
 
 func (rc *RateLimitController) ListPaymentIPs(c *gin.Context) {

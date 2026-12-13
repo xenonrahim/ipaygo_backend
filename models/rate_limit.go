@@ -54,3 +54,14 @@ type BlockedIP struct {
 }
 
 func (BlockedIP) TableName() string { return "blocked_ips" }
+
+// WhitelistedIP records IPs permanently exempted from rate limiting and IP blocking.
+type WhitelistedIP struct {
+	ID        int64     `gorm:"primaryKey" json:"id"`
+	IP        string    `gorm:"size:64;uniqueIndex;not null" json:"ip"`
+	Note      string    `gorm:"size:255;not null;default:''" json:"note"`
+	CreatedBy string    `gorm:"column:created_by;size:120;not null;default:''" json:"created_by"`
+	CreatedAt time.Time `gorm:"column:created_at;not null" json:"created_at"`
+}
+
+func (WhitelistedIP) TableName() string { return "whitelisted_ips" }

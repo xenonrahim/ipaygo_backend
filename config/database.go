@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"backend/migrations"
 	"backend/models"
 
 	"golang.org/x/crypto/bcrypt"
@@ -107,32 +108,14 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		return err
 	}
 
-	if err := db.AutoMigrate(
-		&models.Role{},
-		&models.Permission{},
-		&models.User{},
-		&models.PasswordResetToken{},
-		&models.RolePermission{},
-		&models.BalanceTransaction{},
-		&models.MFSAccount{},
-		&models.MFSProviderSetting{},
-		&models.RoleCharge{},
-		&models.RoleMFSCharge{},
-		&models.UserMFSCharge{},
-		&models.PlatformSetting{},
-		&models.BlockedIP{},
-		&models.Notice{},
-		&models.UserNotification{},
-		&models.Aggregator{},
-		&models.UpstreamErrorLog{},
-		&models.UpstreamWebhookLog{},
-		&models.DeveloperConfig{},
-		&models.PaymentSession{},
-	); err != nil {
-		return fmt.Errorf("auto migrate: %w", err)
+	if _, err := migrations.Up(ctx, db, 0); err != nil {
+		return fmt.Errorf("versioned migrations: %w", err)
 	}
 
 	if err := backfillUserUUIDs(db); err != nil {
+		return err
+	}
+	if err := backfillUserPublicIDs(db); err != nil {
 		return err
 	}
 
@@ -336,6 +319,25 @@ func backfillUserUUIDs(db *gorm.DB) error {
 		}
 		if err := db.Model(&models.User{}).Where("id = ?", id).Update("uuid", uid).Error; err != nil {
 			return fmt.Errorf("backfill uuid for user %d: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func backfillUserPublicIDs(db *gorm.DB) error {
+	var ids []int64
+	if err := db.Model(&models.User{}).
+		Where("public_id IS NULL OR public_id = ''").
+		Pluck("id", &ids).Error; err != nil {
+		return fmt.Errorf("query users without public_id: %w", err)
+	}
+	for _, id := range ids {
+		pid, err := models.NewPublicID(db)
+		if err != nil {
+			return fmt.Errorf("generate public_id for user %d: %w", id, err)
+		}
+		if err := db.Model(&models.User{}).Where("id = ?", id).Update("public_id", pid).Error; err != nil {
+			return fmt.Errorf("backfill public_id for user %d: %w", id, err)
 		}
 	}
 	return nil

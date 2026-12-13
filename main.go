@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"backend/config"
+	"backend/models"
 	"backend/routes"
 )
 
@@ -26,6 +27,8 @@ func main() {
 		log.Fatalf("database migration/seed failed: %v", err)
 	}
 	cancel()
+
+	models.StartSandboxCleanup(db)
 
 	router := routes.SetupRouter(cfg, db)
 	if err := router.Run(":" + cfg.Port); err != nil {

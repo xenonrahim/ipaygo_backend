@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math/big"
 	"time"
 
 	"gorm.io/gorm"
@@ -24,13 +25,15 @@ const (
 // computed for the API response and never stored.
 type User struct {
 	ID           int64     `gorm:"primaryKey" json:"id"`
-	UUID         string    `gorm:"column:uuid;size:36;uniqueIndex" json:"-"`
+	UUID         string    `gorm:"column:uuid;size:36;uniqueIndex" json:"uuid,omitempty"`
+	PublicID     string    `gorm:"column:public_id;size:8;uniqueIndex" json:"public_id,omitempty"`
 	Name         string    `gorm:"size:120;not null" json:"name"`
 	Email        string    `gorm:"size:160;uniqueIndex;not null" json:"email"`
 	PasswordHash string    `gorm:"column:password_hash;not null" json:"-"`
 	Role         string    `gorm:"size:32;index;not null" json:"role"`
 	PartnerID    *int64    `gorm:"column:partner_id;index" json:"partner_id,omitempty"`
 	Balance               float64   `gorm:"type:numeric(14,2);not null;default:0" json:"balance"`
+	SandboxBalance        float64   `gorm:"column:sandbox_balance;type:numeric(14,2);not null;default:0" json:"sandbox_balance"`
 	Held                  float64   `gorm:"type:numeric(14,2);not null;default:0" json:"held"`
 	CreditLimit           float64   `gorm:"column:credit_limit;type:numeric(14,2);not null;default:0" json:"credit_limit"`
 	DepositChargePct      float64   `gorm:"column:deposit_charge_pct;type:numeric(6,2);not null;default:0" json:"deposit_charge_pct"`
@@ -61,8 +64,10 @@ type User struct {
 	TokenVersion          int64      `gorm:"not null;default:1" json:"-"`
 
 	// Computed, not persisted.
-	PartnerName *string `gorm:"-" json:"partner_name,omitempty"`
-	AgentCount  int     `gorm:"-" json:"agent_count"`
+	PartnerName   *string `gorm:"-" json:"partner_name,omitempty"`
+	AgentCount    int     `gorm:"-" json:"agent_count"`
+	TotalDeposit  float64 `gorm:"-" json:"total_deposit"`
+	TotalWithdraw float64 `gorm:"-" json:"total_withdraw"`
 }
 
 func (User) TableName() string { return "users" }
@@ -78,14 +83,44 @@ func NewUUIDv4() (string, error) {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-// BeforeCreate ensures every new user receives a backend-only UUID.
-func (u *User) BeforeCreate(_ *gorm.DB) error {
+// NewPublicID generates a unique random 8-digit numeric ID (10000000-99999999).
+func NewPublicID(tx *gorm.DB) (string, error) {
+	max := big.NewInt(90000000)
+	for attempt := 0; attempt < 20; attempt++ {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		code := fmt.Sprintf("%08d", 10000000+n.Int64())
+		if tx == nil {
+			return code, nil
+		}
+		var cnt int64
+		if err := tx.Model(&User{}).Where("public_id = ?", code).Count(&cnt).Error; err != nil {
+			return "", err
+		}
+		if cnt == 0 {
+			return code, nil
+		}
+	}
+	return "", fmt.Errorf("failed to allocate unique 8-digit public_id")
+}
+
+// BeforeCreate ensures every new user receives a UUID and an 8-digit public_id.
+func (u *User) BeforeCreate(tx *gorm.DB) error {
 	if u.UUID == "" {
 		id, err := NewUUIDv4()
 		if err != nil {
 			return err
 		}
 		u.UUID = id
+	}
+	if u.PublicID == "" {
+		pid, err := NewPublicID(tx)
+		if err != nil {
+			return err
+		}
+		u.PublicID = pid
 	}
 	return nil
 }
@@ -252,7 +287,50 @@ func ListUsers(ctx context.Context, db *gorm.DB, roleFilter string, partnerID *i
 	if err := enrichUsers(ctx, db, users); err != nil {
 		return nil, err
 	}
+	if err := enrichUserLedgerStats(ctx, db, users); err != nil {
+		return nil, err
+	}
 	return users, nil
+}
+
+// enrichUserLedgerStats aggregates completed deposit and withdraw totals per user
+// using the composite idx_bt_user_stats (user_id, status, kind) index.
+func enrichUserLedgerStats(ctx context.Context, db *gorm.DB, users []User) error {
+	if len(users) == 0 {
+		return nil
+	}
+	userIDs := make([]int64, 0, len(users))
+	for _, u := range users {
+		userIDs = append(userIDs, u.ID)
+	}
+	type statRow struct {
+		UserID int64
+		Kind   string
+		Total  float64
+	}
+	var rows []statRow
+	if err := db.WithContext(ctx).
+		Table("balance_transactions").
+		Select("user_id, kind, COALESCE(SUM(amount), 0) AS total").
+		Where("user_id IN ? AND status = ? AND kind IN ?", userIDs, StatusCompleted, []string{"deposit", "withdraw"}).
+		Group("user_id, kind").
+		Scan(&rows).Error; err != nil {
+		return err
+	}
+	dep := make(map[int64]float64, len(users))
+	wd := make(map[int64]float64, len(users))
+	for _, r := range rows {
+		if r.Kind == "deposit" {
+			dep[r.UserID] = r.Total
+		} else if r.Kind == "withdraw" {
+			wd[r.UserID] = r.Total
+		}
+	}
+	for i := range users {
+		users[i].TotalDeposit = dep[users[i].ID]
+		users[i].TotalWithdraw = wd[users[i].ID]
+	}
+	return nil
 }
 
 // CreateUserOptions holds optional profile, limit, and rate overrides when an admin creates an account.
@@ -423,6 +501,9 @@ func DeleteUserPermanently(ctx context.Context, db *gorm.DB, id int64) (bool, er
 			return err
 		}
 		if err := tx.Where("merchant_id = ?", id).Delete(&PaymentSession{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("merchant_id = ?", id).Delete(&SandboxPaymentSession{}).Error; err != nil {
 			return err
 		}
 		if err := tx.Where("user_id = ?", id).Delete(&UserMFSCharge{}).Error; err != nil {

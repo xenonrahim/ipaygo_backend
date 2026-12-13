@@ -34,13 +34,17 @@ type rateLimitCfg struct {
 	AuthLimit    string `json:"authLimit"`
 	PaymentLimit string `json:"paymentLimit"`
 	ReadLimit    string `json:"readLimit"`
-	// H2HLimit is per merchant API key (not per IP): one merchant server sends
-	// all its customers' payments from a single IP.
-	H2HLimit    string `json:"h2hLimit"`
-	Action      string `json:"action"` // http_429 | soft_delay | temp_ban
-	CooldownSec string `json:"cooldownSec"`
-	SendHeaders bool   `json:"sendHeaders"`
+	// API rate limit (separate from browser rate limit)
+	ApiEnabled   *bool  `json:"apiEnabled,omitempty"`
+	H2HLimit     string `json:"h2hLimit"`
+	ApiWindowSec string `json:"apiWindowSec,omitempty"`
+	ApiAction    string `json:"apiAction,omitempty"`
+	Action       string `json:"action"` // http_429 | soft_delay | temp_ban
+	CooldownSec  string `json:"cooldownSec"`
+	SendHeaders  bool   `json:"sendHeaders"`
 }
+
+func boolPtr(v bool) *bool { return &v }
 
 func defaultRateLimitCfg() rateLimitCfg {
 	return rateLimitCfg{
@@ -51,7 +55,10 @@ func defaultRateLimitCfg() rateLimitCfg {
 		AuthLimit:    "10",
 		PaymentLimit: "60",
 		ReadLimit:    "180",
+		ApiEnabled:   boolPtr(true),
 		H2HLimit:     "1200",
+		ApiWindowSec: "60",
+		ApiAction:    "http_429",
 		Action:       "http_429",
 		CooldownSec:  "300",
 		SendHeaders:  true,
@@ -77,6 +84,12 @@ type rateLimiterState struct {
 	blockedOK   bool
 	blockedLoad sync.Mutex
 
+	// Whitelisted IPs are permanently exempted from blocks and rate limits.
+	whitelistMu   sync.RWMutex
+	whitelisted   map[string]bool
+	whitelistAt   time.Time
+	whitelistLoad sync.Mutex
+
 	hitsMu sync.Mutex
 	hits   map[string]int // blocked-IP hit counts waiting to be written
 
@@ -84,9 +97,10 @@ type rateLimiterState struct {
 }
 
 var globalRL = &rateLimiterState{
-	buckets: make(map[string]*rlBucket),
-	blocked: make(map[string]*time.Time),
-	hits:    make(map[string]int),
+	buckets:     make(map[string]*rlBucket),
+	blocked:     make(map[string]*time.Time),
+	whitelisted: make(map[string]bool),
+	hits:        make(map[string]int),
 }
 
 const (
@@ -154,6 +168,7 @@ func InvalidateRateLimitCache() {
 	globalRL.cfgAt = time.Time{}
 	globalRL.mu.Unlock()
 	InvalidateBlockedIPCache()
+	InvalidateWhitelistedIPCache()
 }
 
 // InvalidateBlockedIPCache makes the next request reload the blocked IP list
@@ -162,6 +177,13 @@ func InvalidateBlockedIPCache() {
 	globalRL.blockedMu.Lock()
 	globalRL.blockedAt = time.Time{}
 	globalRL.blockedMu.Unlock()
+}
+
+// InvalidateWhitelistedIPCache makes the next request reload the whitelisted IP list.
+func InvalidateWhitelistedIPCache() {
+	globalRL.whitelistMu.Lock()
+	globalRL.whitelistAt = time.Time{}
+	globalRL.whitelistMu.Unlock()
 }
 
 // ResetRateLimitCounters clears the per-IP / per-key counters, so an IP an
@@ -219,6 +241,40 @@ func (s *rateLimiterState) refreshBlocked(db *gorm.DB) {
 	s.blocked = m
 	s.blockedAt = time.Now()
 	s.blockedOK = true
+}
+
+func (s *rateLimiterState) isWhitelisted(db *gorm.DB, ip string) bool {
+	s.whitelistMu.RLock()
+	stale := time.Since(s.whitelistAt) >= blockedTTL
+	s.whitelistMu.RUnlock()
+	if stale && s.whitelistLoad.TryLock() {
+		s.refreshWhitelisted(db)
+		s.whitelistLoad.Unlock()
+	}
+
+	s.whitelistMu.RLock()
+	ok := s.whitelisted[ip]
+	s.whitelistMu.RUnlock()
+	return ok
+}
+
+func (s *rateLimiterState) refreshWhitelisted(db *gorm.DB) {
+	ctx, cancel := context.WithTimeout(context.Background(), dbLoadBudget)
+	defer cancel()
+	var rows []models.WhitelistedIP
+	err := db.WithContext(ctx).Select("ip").Find(&rows).Error
+	s.whitelistMu.Lock()
+	defer s.whitelistMu.Unlock()
+	if err != nil {
+		s.whitelistAt = time.Now().Add(-blockedTTL + time.Second)
+		return
+	}
+	m := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		m[r.IP] = true
+	}
+	s.whitelisted = m
+	s.whitelistAt = time.Now()
 }
 
 func (s *rateLimiterState) markBlocked(ip string, exp *time.Time) {
@@ -316,6 +372,11 @@ func RateLimitAndIPBlock(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
+		if globalRL.isWhitelisted(db, ip) {
+			c.Next()
+			return
+		}
+
 		now := time.Now()
 		if globalRL.isBlocked(db, ip, now) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
@@ -326,12 +387,26 @@ func RateLimitAndIPBlock(db *gorm.DB) gin.HandlerFunc {
 		}
 
 		cfg := globalRL.getConfig(db)
-		if !cfg.Enabled {
+		isAPIRoute := strings.HasPrefix(path, "/api/h2h/") || strings.HasPrefix(path, "/api/gateway/webhook")
+		if isAPIRoute {
+			apiEnabled := cfg.Enabled
+			if cfg.ApiEnabled != nil {
+				apiEnabled = *cfg.ApiEnabled
+			}
+			if !apiEnabled {
+				c.Next()
+				return
+			}
+		} else if !cfg.Enabled {
 			c.Next()
 			return
 		}
 
-		window := time.Duration(parsePositiveInt(cfg.WindowSec, 60)) * time.Second
+		winStr := cfg.WindowSec
+		if isAPIRoute && strings.TrimSpace(cfg.ApiWindowSec) != "" {
+			winStr = cfg.ApiWindowSec
+		}
+		window := time.Duration(parsePositiveInt(winStr, 60)) * time.Second
 		bucketName := "global"
 		limit := parsePositiveInt(cfg.GlobalRpm, 120) + parsePositiveInt(cfg.BurstLimit, 20)
 		key := ip

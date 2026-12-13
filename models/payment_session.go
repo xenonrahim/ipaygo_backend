@@ -11,6 +11,7 @@ const (
 	DefaultPaymentTimeout    = 10 * time.Minute
 	MinPaymentTimeoutSeconds = 30
 	MaxPaymentTimeoutSeconds = 3600
+	SandboxRetention         = 2 * time.Hour
 )
 
 // PaymentSession tracks a hosted checkout link initiated by a merchant.
@@ -25,6 +26,7 @@ type PaymentSession struct {
 	Method        string     `gorm:"size:24;not null" json:"method"`
 	MFSType       string     `gorm:"column:mfs_type;size:16;not null;default:'personal'" json:"mfs_type"`
 	MFSNumber     string     `gorm:"column:mfs_number;size:32;not null;default:''" json:"mfs_number"`
+	FromNumber    string     `gorm:"column:from_number;size:32;not null;default:''" json:"from_number"`
 	MFSAccountID  *int64     `gorm:"column:mfs_account_id" json:"mfs_account_id,omitempty"`
 	Note          string     `gorm:"type:text;not null;default:''" json:"note"`
 	RedirectURL   string     `gorm:"column:redirect_url;type:text;not null;default:''" json:"redirect_url"`

@@ -1,0 +1,190 @@
+package migrations
+
+import (
+	"backend/models"
+
+	"gorm.io/gorm"
+)
+
+func init() {
+	Register(Migration{
+		Version: "20261214_000",
+		Name:    "create_auth_rbac_tables",
+		Up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(
+				&models.Role{},
+				&models.Permission{},
+				&models.User{},
+				&models.PasswordResetToken{},
+				&models.RolePermission{},
+			)
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(
+				&models.RolePermission{},
+				&models.PasswordResetToken{},
+				&models.User{},
+				&models.Permission{},
+				&models.Role{},
+			)
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_001",
+		Name:    "create_ledger_mfs_tables",
+		Up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(
+				&models.BalanceTransaction{},
+				&models.MFSAccount{},
+				&models.MFSProviderSetting{},
+			)
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(
+				&models.MFSProviderSetting{},
+				&models.MFSAccount{},
+				&models.BalanceTransaction{},
+			)
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_002",
+		Name:    "create_charges_settings_tables",
+		Up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(
+				&models.RoleCharge{},
+				&models.RoleMFSCharge{},
+				&models.UserMFSCharge{},
+				&models.PlatformSetting{},
+			)
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(
+				&models.PlatformSetting{},
+				&models.UserMFSCharge{},
+				&models.RoleMFSCharge{},
+				&models.RoleCharge{},
+			)
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_003",
+		Name:    "create_security_notices_tables",
+		Up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(
+				&models.BlockedIP{},
+				&models.WhitelistedIP{},
+				&models.Notice{},
+				&models.UserNotification{},
+			)
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(
+				&models.UserNotification{},
+				&models.Notice{},
+				&models.WhitelistedIP{},
+				&models.BlockedIP{},
+			)
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_004",
+		Name:    "create_aggregator_developer_tables",
+		Up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(
+				&models.Aggregator{},
+				&models.UpstreamErrorLog{},
+				&models.UpstreamWebhookLog{},
+				&models.DeveloperConfig{},
+			)
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(
+				&models.DeveloperConfig{},
+				&models.UpstreamWebhookLog{},
+				&models.UpstreamErrorLog{},
+				&models.Aggregator{},
+			)
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_005",
+		Name:    "create_payment_sessions_table",
+		Up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&models.PaymentSession{})
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(&models.PaymentSession{})
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_006",
+		Name:    "add_from_number_to_payment_sessions",
+		Up: func(tx *gorm.DB) error {
+			if !tx.Migrator().HasColumn(&models.PaymentSession{}, "from_number") {
+				return tx.Migrator().AddColumn(&models.PaymentSession{}, "from_number")
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			if tx.Migrator().HasColumn(&models.PaymentSession{}, "from_number") {
+				return tx.Migrator().DropColumn(&models.PaymentSession{}, "from_number")
+			}
+			return nil
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_007",
+		Name:    "create_sandbox_payment_sessions",
+		Up: func(tx *gorm.DB) error {
+			if !tx.Migrator().HasTable(&models.SandboxPaymentSession{}) {
+				return tx.Migrator().CreateTable(&models.SandboxPaymentSession{})
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(&models.SandboxPaymentSession{})
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_008",
+		Name:    "add_kind_to_sandbox_payment_sessions",
+		Up: func(tx *gorm.DB) error {
+			if !tx.Migrator().HasColumn(&models.SandboxPaymentSession{}, "kind") {
+				return tx.Migrator().AddColumn(&models.SandboxPaymentSession{}, "kind")
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			if tx.Migrator().HasColumn(&models.SandboxPaymentSession{}, "kind") {
+				return tx.Migrator().DropColumn(&models.SandboxPaymentSession{}, "kind")
+			}
+			return nil
+		},
+	})
+
+	Register(Migration{
+		Version: "20261214_009",
+		Name:    "add_sandbox_balance_to_users",
+		Up: func(tx *gorm.DB) error {
+			if !tx.Migrator().HasColumn(&models.User{}, "sandbox_balance") {
+				return tx.Migrator().AddColumn(&models.User{}, "sandbox_balance")
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			if tx.Migrator().HasColumn(&models.User{}, "sandbox_balance") {
+				return tx.Migrator().DropColumn(&models.User{}, "sandbox_balance")
+			}
+			return nil
+		},
+	})
+}

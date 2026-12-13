@@ -80,6 +80,15 @@ func IsSecretAPIKey(keyType, value string) bool {
 	return strings.HasPrefix(value, "sk_")
 }
 
+// IsPublishableAPIKey reports whether a stored key is a public/publishable key.
+// Older rows without a keyType are recognised by their pk_ prefix.
+func IsPublishableAPIKey(keyType, value string) bool {
+	if keyType != "" {
+		return keyType == "publishable"
+	}
+	return strings.HasPrefix(value, "pk_")
+}
+
 // GetMerchantAuthorizedKey returns the merchant's authorized key for the given mode (or active mode).
 func GetMerchantAuthorizedKey(ctx context.Context, db *gorm.DB, userID int64, mode string) string {
 	row, err := GetOrCreateDeveloperConfig(ctx, db, userID)

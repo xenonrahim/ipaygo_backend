@@ -106,6 +106,9 @@ func DispatchMerchantWebhook(db *gorm.DB, merchantID int64, eventName string, da
 				"X-Webhook-Delivery":  deliveryID,
 				"X-Webhook-Signature": sig,
 			}
+			if strings.TrimSpace(w.Secret) != "" {
+				reqHeaders["X-Webhook-Secret"] = strings.TrimSpace(w.Secret)
+			}
 
 			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(w.URL), bytes.NewReader(payloadBytes))
 			if err != nil {

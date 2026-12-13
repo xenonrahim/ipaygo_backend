@@ -292,6 +292,9 @@ func (dc *DeveloperController) TestWebhook(c *gin.Context) {
 		"X-Webhook-Delivery":  deliveryID,
 		"X-Webhook-Signature": sig,
 	}
+	if strings.TrimSpace(secret) != "" {
+		reqHeaders["X-Webhook-Secret"] = strings.TrimSpace(secret)
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
 	if err != nil {
@@ -365,4 +368,56 @@ func (dc *DeveloperController) TestWebhook(c *gin.Context) {
 		"log":  logEntry,
 		"logs": logs,
 	})
+}
+
+// ListSandboxTransactions returns sandbox payment sessions from the last 2 hours for Developer Options.
+func (dc *DeveloperController) ListSandboxTransactions(c *gin.Context) {
+	u := middleware.CurrentUser(c)
+	if u == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	_, _ = models.PurgeExpiredSandboxSessions(ctx, dc.DB)
+
+	cutoff := time.Now().Add(-models.SandboxRetention)
+	q := dc.DB.WithContext(ctx).
+		Where("created_at >= ?", cutoff).
+		Order("created_at DESC").
+		Limit(100)
+	if u.Role != models.RoleAdmin {
+		q = q.Where("merchant_id = ?", u.ID)
+	}
+
+	var rows []models.SandboxPaymentSession
+	if err := q.Find(&rows).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load sandbox transactions"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"transactions":    rows,
+		"retention_hours": 2,
+	})
+}
+
+// ClearSandboxTransactions deletes all sandbox payment sessions for the current merchant (or all for admin).
+func (dc *DeveloperController) ClearSandboxTransactions(c *gin.Context) {
+	u := middleware.CurrentUser(c)
+	if u == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	q := dc.DB.WithContext(ctx)
+	if u.Role != models.RoleAdmin {
+		q = q.Where("merchant_id = ?", u.ID)
+	}
+	if err := q.Delete(&models.SandboxPaymentSession{}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to clear sandbox transactions"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
