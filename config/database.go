@@ -132,6 +132,10 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		return fmt.Errorf("auto migrate: %w", err)
 	}
 
+	if err := backfillUserUUIDs(db); err != nil {
+		return err
+	}
+
 	// --- Roles ---
 	roles := []models.Role{
 		{Name: "admin", Description: "Full system administration and RBAC management"},
@@ -314,5 +318,25 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		}
 	}
 
+	return nil
+}
+
+// backfillUserUUIDs assigns a UUID v4 to any existing user missing one.
+func backfillUserUUIDs(db *gorm.DB) error {
+	var ids []int64
+	if err := db.Model(&models.User{}).
+		Where("uuid IS NULL OR uuid = ''").
+		Pluck("id", &ids).Error; err != nil {
+		return fmt.Errorf("query users without uuid: %w", err)
+	}
+	for _, id := range ids {
+		uid, err := models.NewUUIDv4()
+		if err != nil {
+			return fmt.Errorf("generate uuid for user %d: %w", id, err)
+		}
+		if err := db.Model(&models.User{}).Where("id = ?", id).Update("uuid", uid).Error; err != nil {
+			return fmt.Errorf("backfill uuid for user %d: %w", id, err)
+		}
+	}
 	return nil
 }

@@ -2,6 +2,8 @@ package models
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
@@ -22,6 +24,7 @@ const (
 // computed for the API response and never stored.
 type User struct {
 	ID           int64     `gorm:"primaryKey" json:"id"`
+	UUID         string    `gorm:"column:uuid;size:36;uniqueIndex" json:"-"`
 	Name         string    `gorm:"size:120;not null" json:"name"`
 	Email        string    `gorm:"size:160;uniqueIndex;not null" json:"email"`
 	PasswordHash string    `gorm:"column:password_hash;not null" json:"-"`
@@ -63,6 +66,29 @@ type User struct {
 }
 
 func (User) TableName() string { return "users" }
+
+// NewUUIDv4 generates a random RFC 4122 version 4 UUID.
+func NewUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// BeforeCreate ensures every new user receives a backend-only UUID.
+func (u *User) BeforeCreate(_ *gorm.DB) error {
+	if u.UUID == "" {
+		id, err := NewUUIDv4()
+		if err != nil {
+			return err
+		}
+		u.UUID = id
+	}
+	return nil
+}
 
 type PasswordResetToken struct {
 	ID        int64      `gorm:"primaryKey"`
