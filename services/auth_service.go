@@ -156,7 +156,7 @@ func (s *AuthService) Impersonate(ctx context.Context, actor *models.User, targe
 	return s.buildSession(ctx, target)
 }
 
-func (s *AuthService) UpdateProfile(ctx context.Context, actor *models.User, name, avatarURL, redirectURL *string) (*models.User, error) {
+func (s *AuthService) UpdateProfile(ctx context.Context, actor *models.User, name, avatarURL, redirectURL, successURL *string) (*models.User, error) {
 	if actor == nil {
 		return nil, NewError(http.StatusUnauthorized, "unauthorized")
 	}
@@ -173,6 +173,9 @@ func (s *AuthService) UpdateProfile(ctx context.Context, actor *models.User, nam
 	}
 	if redirectURL != nil {
 		fields["redirect_url"] = strings.TrimSpace(*redirectURL)
+	}
+	if successURL != nil {
+		fields["success_url"] = strings.TrimSpace(*successURL)
 	}
 	if len(fields) == 0 {
 		return actor, nil

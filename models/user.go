@@ -46,6 +46,7 @@ type User struct {
 	KYCVerifiedAt         *time.Time `gorm:"column:kyc_verified_at" json:"kyc_verified_at,omitempty"`
 	AvatarURL             string     `gorm:"column:avatar_url;type:text;not null;default:''" json:"avatar_url"`
 	RedirectURL           string     `gorm:"column:redirect_url;type:text;not null;default:''" json:"redirect_url"`
+	SuccessURL            string     `gorm:"column:success_url;type:text;not null;default:''" json:"success_url"`
 	UpstreamMemberID      string     `gorm:"column:upstream_member_id;size:80;not null;default:''" json:"upstream_member_id,omitempty"`
 	UpstreamUsername      string     `gorm:"column:upstream_username;size:80;not null;default:''" json:"upstream_username,omitempty"`
 	UpstreamPublicKey     string     `gorm:"column:upstream_public_key;type:text;not null;default:''" json:"upstream_public_key,omitempty"`

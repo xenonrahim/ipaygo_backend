@@ -657,9 +657,14 @@ func (gc *GatewayController) ReceiveAggregatorWebhook(c *gin.Context) {
 					"trx_id":       trxID,
 					"reference":    sess.Reference,
 					"redirect_url": sess.RedirectURL,
+					"success_url":  sess.SuccessURL,
 				})
 				gc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
 			}
+
+			sess.TrxID = trxID
+			sess.Status = "completed"
+			services.HitSuccessURL(sess)
 
 			services.DispatchMerchantWebhook(gc.DB, sess.MerchantID, "deposit.completed", map[string]any{
 				"token":      sess.Token,

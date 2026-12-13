@@ -24,14 +24,28 @@ type PaymentController struct {
 }
 
 type initiatePaymentReq struct {
-	Amount      float64 `json:"amount" binding:"required,gt=0"`
-	Method      string  `json:"method" binding:"required"`
-	MFSType     string  `json:"mfs_type"`
-	MFSNumber   string  `json:"mfs_number"`
-	Reference   string  `json:"reference"`
-	Note        string  `json:"note"`
-	RedirectURL string  `json:"redirect_url"`
-	Draft       bool    `json:"draft"`
+	Amount         float64 `json:"amount" binding:"required,gt=0"`
+	Method         string  `json:"method" binding:"required"`
+	MFSType        string  `json:"mfs_type"`
+	MFSNumber      string  `json:"mfs_number"`
+	Reference      string  `json:"reference"`
+	Note           string  `json:"note"`
+	RedirectURL    string  `json:"redirect_url"`
+	SuccessURL     string  `json:"success_url"`
+	TimeoutSeconds int     `json:"timeout_seconds"`
+	Draft          bool    `json:"draft"`
+}
+
+func resolvePaymentExpiry(timeoutSeconds int, now time.Time) time.Time {
+	if timeoutSeconds <= 0 {
+		return now.Add(models.DefaultPaymentTimeout)
+	}
+	if timeoutSeconds < models.MinPaymentTimeoutSeconds {
+		timeoutSeconds = models.MinPaymentTimeoutSeconds
+	} else if timeoutSeconds > models.MaxPaymentTimeoutSeconds {
+		timeoutSeconds = models.MaxPaymentTimeoutSeconds
+	}
+	return now.Add(time.Duration(timeoutSeconds) * time.Second)
 }
 
 func (pc *PaymentController) isTestMode(ctx context.Context) bool {
@@ -93,7 +107,7 @@ func (pc *PaymentController) Initiate(c *gin.Context) {
 	var mfsAccID *int64
 
 	if targetNumber == "" || testMode {
-		acc, err := (&services.MFSService{DB: pc.DB}).SelectOnlineMFSForChannel(ctx, method, mfsType, false)
+		acc, err := (&services.MFSService{DB: pc.DB}).SelectOnlineMFSForChannel(ctx, method, mfsType, testMode)
 		if err != nil {
 			status, msg := services.HTTPStatusAndMessage(err)
 			c.JSON(status, gin.H{"error": msg})
@@ -137,6 +151,10 @@ func (pc *PaymentController) Initiate(c *gin.Context) {
 	if redirectURL == "" {
 		redirectURL = strings.TrimSpace(u.RedirectURL)
 	}
+	successURL := strings.TrimSpace(req.SuccessURL)
+	if successURL == "" {
+		successURL = strings.TrimSpace(u.SuccessURL)
+	}
 
 	ref := customRef
 	if ref == "" {
@@ -145,6 +163,7 @@ func (pc *PaymentController) Initiate(c *gin.Context) {
 
 	token := models.NewPaymentToken()
 	now := time.Now()
+	expiresAt := resolvePaymentExpiry(req.TimeoutSeconds, now)
 	sess := models.PaymentSession{
 		Token:         token,
 		MerchantID:    u.ID,
@@ -158,8 +177,10 @@ func (pc *PaymentController) Initiate(c *gin.Context) {
 		MFSAccountID:  mfsAccID,
 		Note:          strings.TrimSpace(req.Note),
 		RedirectURL:   redirectURL,
+		SuccessURL:    successURL,
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
+		ExpiresAt:     &expiresAt,
 		TestMode:      testMode,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -191,12 +212,14 @@ func (pc *PaymentController) Initiate(c *gin.Context) {
 // DemoInitiate creates a public sandbox PaymentSession without requiring login or touching any ledger balance.
 func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 	var req struct {
-		Amount      float64 `json:"amount"`
-		Method      string  `json:"method"`
-		MFSType     string  `json:"mfs_type"`
-		Reference   string  `json:"reference"`
-		Note        string  `json:"note"`
-		RedirectURL string  `json:"redirect_url"`
+		Amount         float64 `json:"amount"`
+		Method         string  `json:"method"`
+		MFSType        string  `json:"mfs_type"`
+		Reference      string  `json:"reference"`
+		Note           string  `json:"note"`
+		RedirectURL    string  `json:"redirect_url"`
+		SuccessURL     string  `json:"success_url"`
+		TimeoutSeconds int     `json:"timeout_seconds"`
 	}
 	_ = c.ShouldBindJSON(&req)
 
@@ -228,7 +251,7 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	acc, err := (&services.MFSService{DB: pc.DB}).SelectOnlineMFSForChannel(ctx, method, mfsType, false)
+	acc, err := (&services.MFSService{DB: pc.DB}).SelectOnlineMFSForChannel(ctx, method, mfsType, true)
 	if err != nil {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})
@@ -260,6 +283,8 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 		reference = "DEMO-" + strings.ToUpper(strings.TrimPrefix(token, "pay_"))
 	}
 	redirectURL := strings.TrimSpace(req.RedirectURL)
+	successURL := strings.TrimSpace(req.SuccessURL)
+	expiresAt := resolvePaymentExpiry(req.TimeoutSeconds, now)
 
 	// The public demo is unauthenticated, so it must never create a real ledger
 	// deposit on any merchant account (anyone on the internet can call it).
@@ -277,8 +302,10 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 		MFSAccountID:  mfsAccID,
 		Note:          note,
 		RedirectURL:   redirectURL,
+		SuccessURL:    successURL,
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
+		ExpiresAt:     &expiresAt,
 		TestMode:      true,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -301,12 +328,46 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 func (pc *PaymentController) GetSession(c *gin.Context) {
 	token := strings.TrimSpace(c.Param("token"))
 	var sess models.PaymentSession
-	if err := pc.DB.WithContext(c.Request.Context()).Where("token = ?", token).First(&sess).Error; err != nil {
+	ctx := c.Request.Context()
+	if err := pc.DB.WithContext(ctx).Where("token = ?", token).First(&sess).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "payment session not found"})
 		return
 	}
+	pc.expireIfTimedOut(ctx, &sess, time.Now())
+	if sess.ExpiresAt == nil {
+		exp := sess.EffectiveExpiresAt()
+		if !exp.IsZero() {
+			sess.ExpiresAt = &exp
+		}
+	}
 	// Public endpoint (anyone with the checkout link): never include merchant keys here.
-	c.JSON(http.StatusOK, gin.H{"session": sess})
+	c.JSON(http.StatusOK, gin.H{
+		"session":     sess,
+		"server_time": time.Now().UTC(),
+	})
+}
+
+// ExpireSession marks an unfinished payment session as pending once its timer
+// has elapsed (with a 2-second grace window for network/clock jitter).
+func (pc *PaymentController) ExpireSession(c *gin.Context) {
+	token := strings.TrimSpace(c.Param("token"))
+	ctx := c.Request.Context()
+	var sess models.PaymentSession
+	if err := pc.DB.WithContext(ctx).Where("token = ?", token).First(&sess).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "payment session not found"})
+		return
+	}
+	pc.expireIfTimedOut(ctx, &sess, time.Now().Add(2*time.Second))
+	if sess.ExpiresAt == nil {
+		exp := sess.EffectiveExpiresAt()
+		if !exp.IsZero() {
+			sess.ExpiresAt = &exp
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"session":     sess,
+		"server_time": time.Now().UTC(),
+	})
 }
 
 func (pc *PaymentController) authenticateMerchantAPIKey(c *gin.Context) (*models.User, string, bool) {
@@ -398,6 +459,8 @@ func h2hPaymentPayload(s models.PaymentSession) gin.H {
 		"merchant_name": s.MerchantName,
 		"note":          s.Note,
 		"redirect_url":  s.RedirectURL,
+		"success_url":   s.SuccessURL,
+		"expires_at":    s.ExpiresAt,
 		"payment_path":  "/pay/" + s.Token,
 		"created_at":    s.CreatedAt,
 		"updated_at":    s.UpdatedAt,
@@ -530,6 +593,10 @@ func (pc *PaymentController) H2HInitiate(c *gin.Context) {
 	if redirectURL == "" {
 		redirectURL = strings.TrimSpace(u.RedirectURL)
 	}
+	successURL := strings.TrimSpace(req.SuccessURL)
+	if successURL == "" {
+		successURL = strings.TrimSpace(u.SuccessURL)
+	}
 	ref := customRef
 	if ref == "" {
 		ref = txnView.Reference
@@ -537,6 +604,7 @@ func (pc *PaymentController) H2HInitiate(c *gin.Context) {
 
 	token := models.NewPaymentToken()
 	now := time.Now()
+	expiresAt := resolvePaymentExpiry(req.TimeoutSeconds, now)
 	sess := models.PaymentSession{
 		Token:         token,
 		MerchantID:    u.ID,
@@ -550,8 +618,10 @@ func (pc *PaymentController) H2HInitiate(c *gin.Context) {
 		MFSAccountID:  &acc.ID,
 		Note:          strings.TrimSpace(req.Note),
 		RedirectURL:   redirectURL,
+		SuccessURL:    successURL,
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
+		ExpiresAt:     &expiresAt,
 		TestMode:      keyMode == "sandbox",
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -580,12 +650,14 @@ func (pc *PaymentController) H2HGetSession(c *gin.Context) {
 	}
 	token := strings.TrimSpace(c.Param("token"))
 	var sess models.PaymentSession
-	if err := pc.DB.WithContext(c.Request.Context()).
+	ctx := c.Request.Context()
+	if err := pc.DB.WithContext(ctx).
 		Where("(token = ? OR reference = ?) AND merchant_id = ?", token, token, u.ID).
 		First(&sess).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"ok": false, "error": "payment session not found"})
 		return
 	}
+	pc.expireIfTimedOut(ctx, &sess, time.Now())
 	c.JSON(http.StatusOK, gin.H{"ok": true, "payment": h2hPaymentPayload(sess)})
 }
 // H2HSubmit submits the customer's TrxID for an H2H payment session and triggers verification.
@@ -756,10 +828,12 @@ func (pc *PaymentController) SubmitSession(c *gin.Context) {
 func (pc *PaymentController) StreamWS(c *gin.Context) {
 	token := strings.TrimSpace(c.Param("token"))
 	var sess models.PaymentSession
-	if err := pc.DB.WithContext(c.Request.Context()).Where("token = ?", token).First(&sess).Error; err != nil {
+	ctx := c.Request.Context()
+	if err := pc.DB.WithContext(ctx).Where("token = ?", token).First(&sess).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "payment session not found"})
 		return
 	}
+	pc.expireIfTimedOut(ctx, &sess, time.Now())
 
 	client, err := utils.UpgradeWebSocket(c.Writer, c.Request)
 	if err != nil {
@@ -772,5 +846,7 @@ func (pc *PaymentController) StreamWS(c *gin.Context) {
 		"trx_id":       sess.TrxID,
 		"reference":    sess.Reference,
 		"redirect_url": sess.RedirectURL,
+		"success_url":  sess.SuccessURL,
+		"expires_at":   sess.ExpiresAt,
 	})
 }

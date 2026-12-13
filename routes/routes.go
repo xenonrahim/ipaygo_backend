@@ -80,6 +80,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	smtpCtrl := &controllers.SMTPController{DB: db}
 	developerCtrl := &controllers.DeveloperController{DB: db}
 	paymentCtrl := &controllers.PaymentController{DB: db, Hub: wsHub, Balance: balanceSvc}
+	paymentCtrl.StartExpirySweeper(context.Background())
 
 	api := router.Group("/api")
 	api.Use(middleware.RateLimitAndIPBlock(db))
@@ -95,6 +96,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		api.POST("/payments/demo", paymentCtrl.DemoInitiate)
 		api.GET("/payments/session/:token", paymentCtrl.GetSession)
 		api.POST("/payments/session/:token/submit", paymentCtrl.SubmitSession)
+		api.POST("/payments/session/:token/expire", paymentCtrl.ExpireSession)
 		api.POST("/developers/verify", developerCtrl.VerifyKey)
 		api.GET("/ws/payments/:token", paymentCtrl.StreamWS)
 

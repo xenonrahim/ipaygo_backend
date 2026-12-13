@@ -22,6 +22,7 @@ const (
 	sessVerifying = "verifying"
 	sessCompleted = "completed"
 	sessFailed    = "failed"
+	sessPending   = "pending"
 )
 
 var trxIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{4,64}$`)
@@ -30,6 +31,7 @@ var (
 	errTrxInvalid   = errors.New("transaction ID must be 4-64 letters or digits")
 	errTrxUsed      = errors.New("this transaction ID has already been used for another payment")
 	errSessBusy     = errors.New("this payment is already being verified")
+	errSessExpired  = errors.New("payment time expired — this session is now pending")
 	errSessNotFound = errors.New("payment session not found")
 )
 
@@ -38,6 +40,9 @@ var (
 // completed, and refuses a session that is already verifying, so the same payment can
 // never be settled twice.
 func (pc *PaymentController) claimTrxForSession(ctx context.Context, sess *models.PaymentSession, trxID string) error {
+	if pc.expireIfTimedOut(ctx, sess, time.Now()) {
+		return errSessExpired
+	}
 	trxID = strings.TrimSpace(trxID)
 	if !trxIDPattern.MatchString(trxID) {
 		return errTrxInvalid
@@ -85,6 +90,8 @@ func trxClaimHTTPStatus(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, errTrxUsed), errors.Is(err, errSessBusy):
 		return http.StatusConflict
+	case errors.Is(err, errSessExpired):
+		return http.StatusGone
 	default:
 		return http.StatusInternalServerError
 	}
@@ -174,8 +181,11 @@ func (pc *PaymentController) setSessionStatus(ctx context.Context, s models.Paym
 	switch status {
 	case sessCompleted:
 		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "deposit.completed", h2hPaymentPayload(s), s.TestMode)
+		services.HitSuccessURL(s)
 	case sessFailed:
 		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "deposit.failed", h2hPaymentPayload(s), s.TestMode)
+	case sessPending:
+		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "payment.pending", h2hPaymentPayload(s), s.TestMode)
 	}
 	if pc.Hub == nil {
 		return
@@ -186,8 +196,87 @@ func (pc *PaymentController) setSessionStatus(ctx context.Context, s models.Paym
 		"trx_id":       s.TrxID,
 		"reference":    s.Reference,
 		"redirect_url": s.RedirectURL,
+		"success_url":  s.SuccessURL,
+		"expires_at":   s.ExpiresAt,
 	})
 	pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+}
+
+// expireIfTimedOut transitions an unfinished session to "pending" once its
+// expiration time has passed. Returns true when the session is now pending.
+func (pc *PaymentController) expireIfTimedOut(ctx context.Context, sess *models.PaymentSession, asOf time.Time) bool {
+	if sess == nil {
+		return false
+	}
+	if sess.Status == sessCompleted || sess.Status == sessPending {
+		return sess.Status == sessPending
+	}
+	exp := sess.EffectiveExpiresAt()
+	if exp.IsZero() || asOf.Before(exp) {
+		return false
+	}
+	now := time.Now()
+	res := pc.DB.WithContext(ctx).Model(&models.PaymentSession{}).
+		Where("id = ? AND status IN ?", sess.ID, []string{sessInitiated, sessVerifying, sessFailed}).
+		Updates(map[string]any{
+			"status":     sessPending,
+			"updated_at": now,
+		})
+	if res.Error != nil {
+		return false
+	}
+	if res.RowsAffected > 0 {
+		sess.Status = sessPending
+		sess.UpdatedAt = now
+		services.DispatchMerchantWebhook(pc.DB, sess.MerchantID, "payment.pending", h2hPaymentPayload(*sess), sess.TestMode)
+		if pc.Hub != nil {
+			pc.Hub.Broadcast(sess.Token, gin.H{
+				"type":         "status",
+				"status":       sessPending,
+				"trx_id":       sess.TrxID,
+				"reference":    sess.Reference,
+				"redirect_url": sess.RedirectURL,
+				"success_url":  sess.SuccessURL,
+				"expires_at":   sess.ExpiresAt,
+			})
+			pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+		}
+		return true
+	}
+	var fresh models.PaymentSession
+	if err := pc.DB.WithContext(ctx).First(&fresh, sess.ID).Error; err == nil {
+		*sess = fresh
+	}
+	return sess.Status == sessPending
+}
+
+// StartExpirySweeper periodically marks timed-out checkout sessions as pending
+// even if the customer closed the browser tab before the countdown finished.
+func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				var expired []models.PaymentSession
+				cutoff := now.Add(-models.DefaultPaymentTimeout)
+				err := pc.DB.WithContext(ctx).
+					Where("status IN ?", []string{sessInitiated, sessVerifying, sessFailed}).
+					Where("(expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at <= ?)", now, cutoff).
+					Limit(100).
+					Find(&expired).Error
+				if err != nil {
+					continue
+				}
+				for i := range expired {
+					pc.expireIfTimedOut(ctx, &expired[i], now)
+				}
+			}
+		}
+	}()
 }
 
 // startTrxVerification claims the TrxID and kicks off background verification.

@@ -166,6 +166,7 @@ type updateProfileRequest struct {
 	Name        *string `json:"name"`
 	AvatarURL   *string `json:"avatar_url"`
 	RedirectURL *string `json:"redirect_url"`
+	SuccessURL  *string `json:"success_url"`
 }
 
 func (ac *AuthController) UpdateProfile(c *gin.Context) {
@@ -174,7 +175,7 @@ func (ac *AuthController) UpdateProfile(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid profile payload"})
 		return
 	}
-	user, err := ac.Service.UpdateProfile(c.Request.Context(), middleware.CurrentUser(c), req.Name, req.AvatarURL, req.RedirectURL)
+	user, err := ac.Service.UpdateProfile(c.Request.Context(), middleware.CurrentUser(c), req.Name, req.AvatarURL, req.RedirectURL, req.SuccessURL)
 	if err != nil {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})

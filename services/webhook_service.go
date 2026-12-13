@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -180,5 +181,55 @@ func DispatchMerchantWebhook(db *gorm.DB, merchantID int64, eventName string, da
 				"logs_json":  string(lb),
 				"updated_at": time.Now(),
 			}).Error
+	}()
+}
+
+// HitSuccessURL sends a server-side HTTP POST notification to the session's
+// success_url (when it is an absolute http/https URL) after a payment succeeds.
+func HitSuccessURL(s models.PaymentSession) {
+	target := strings.TrimSpace(s.SuccessURL)
+	if target == "" {
+		return
+	}
+	lower := strings.ToLower(target)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		payload := map[string]any{
+			"event":        "payment.completed",
+			"token":        s.Token,
+			"reference":    s.Reference,
+			"amount":       s.Amount,
+			"currency":     "BDT",
+			"method":       s.Method,
+			"mfs_type":     s.MFSType,
+			"mfs_number":   s.MFSNumber,
+			"trx_id":       s.TrxID,
+			"status":       "completed",
+			"test_mode":    s.TestMode,
+			"completed_at": time.Now().UTC().Format(time.RFC3339),
+		}
+		bodyBytes, _ := json.Marshal(payload)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(bodyBytes))
+		if err != nil {
+			log.Printf("payment %s: invalid success_url %q: %v", s.Token, target, err)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "NewGateway-Callback/1.0")
+
+		client := utils.NewPublicOnlyHTTPClient(8 * time.Second)
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("payment %s: success_url hit failed (%s): %v", s.Token, target, err)
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		_ = resp.Body.Close()
 	}()
 }

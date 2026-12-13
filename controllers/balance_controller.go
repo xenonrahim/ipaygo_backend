@@ -69,7 +69,11 @@ func (bc *BalanceController) syncPaymentSession(ctx context.Context, txnID int64
 			"trx_id":       sess.TrxID,
 			"reference":    sess.Reference,
 			"redirect_url": sess.RedirectURL,
+			"success_url":  sess.SuccessURL,
 		})
+	}
+	if status == "completed" {
+		services.HitSuccessURL(sess)
 	}
 }
 
