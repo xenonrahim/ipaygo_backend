@@ -48,6 +48,7 @@ type User struct {
 	RedirectURL           string     `gorm:"column:redirect_url;type:text;not null;default:''" json:"redirect_url"`
 	CreatedAt             time.Time  `json:"created_at"`
 	UpdatedAt             time.Time  `json:"updated_at"`
+	TokenVersion          int64      `gorm:"not null;default:1" json:"-"`
 
 	// Computed, not persisted.
 	PartnerName *string `gorm:"-" json:"partner_name,omitempty"`

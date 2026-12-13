@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"html"
 	"net/http"
 	"strconv"
 
@@ -75,14 +76,14 @@ func (ac *AuthController) Register(c *gin.Context) {
 			name := req.Name
 			role := req.Role
 			go func() {
-				html := fmt.Sprintf(
+				bodyHTML := fmt.Sprintf(
 					`<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
 						<h2 style="margin:0 0 12px;color:#0f172a;">Welcome, %s!</h2>
 						<p style="color:#475569;line-height:1.6;">Your <strong>%s</strong> account (%s) has been created. Your KYC submission is under review and you will be notified once approved.</p>
 					</div>`,
-					name, role, to,
+					html.EscapeString(name), html.EscapeString(role), html.EscapeString(to),
 				)
-				_ = utils.SendEmail(smtpCfg, to, "Account Created — Welcome to Gateway", html)
+				_ = utils.SendEmail(smtpCfg, to, "Account Created — Welcome to Gateway", bodyHTML)
 			}()
 		}
 	}
@@ -192,12 +193,13 @@ func (ac *AuthController) ChangePassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "current_password and new_password (6+ chars) are required"})
 		return
 	}
-	if err := ac.Service.ChangePassword(c.Request.Context(), middleware.CurrentUser(c), req.CurrentPassword, req.NewPassword); err != nil {
+	token, err := ac.Service.ChangePassword(c.Request.Context(), middleware.CurrentUser(c), req.CurrentPassword, req.NewPassword)
+	if err != nil {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "token": token})
 }
 
 type forgotPasswordRequest struct {
@@ -238,6 +240,12 @@ func (ac *AuthController) ForgotPassword(c *gin.Context) {
 			})
 			return
 		}
+	}
+	if gin.Mode() == gin.ReleaseMode {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "Email delivery is not configured. Please contact an administrator to reset your password.",
+		})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":         true,

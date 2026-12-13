@@ -55,7 +55,7 @@ func (s *AuthService) Register(ctx context.Context, input RegisterInput) (*AuthS
 		if err != nil {
 			return nil, WrapError(http.StatusInternalServerError, "failed to validate partner", err)
 		}
-		if p == nil || p.Role != models.RolePartner || !p.IsActive {
+		if p == nil || p.Role != models.RolePartner || !p.IsActive || p.KYCStatus != models.KYCVerified {
 			return nil, NewError(http.StatusBadRequest, "selected partner is not valid")
 		}
 		partnerID = input.PartnerID
@@ -118,7 +118,11 @@ func (s *AuthService) PublicPartners(ctx context.Context) ([]models.User, error)
 }
 
 func (s *AuthService) Login(ctx context.Context, email, password string) (*AuthSession, error) {
-	user, err := models.FindUserByEmail(ctx, s.DB, email)
+	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	if cleanEmail == "" || password == "" {
+		return nil, NewError(http.StatusBadRequest, "email and password are required")
+	}
+	user, err := models.FindUserByEmail(ctx, s.DB, cleanEmail)
 	if err != nil {
 		return nil, WrapError(http.StatusInternalServerError, "database error", err)
 	}
@@ -179,26 +183,32 @@ func (s *AuthService) UpdateProfile(ctx context.Context, actor *models.User, nam
 	return u, nil
 }
 
-func (s *AuthService) ChangePassword(ctx context.Context, actor *models.User, currentPassword, newPassword string) error {
+func (s *AuthService) ChangePassword(ctx context.Context, actor *models.User, currentPassword, newPassword string) (string, error) {
 	if actor == nil {
-		return NewError(http.StatusUnauthorized, "unauthorized")
+		return "", NewError(http.StatusUnauthorized, "unauthorized")
 	}
 	if len(newPassword) < 6 {
-		return NewError(http.StatusBadRequest, "new password must be at least 6 characters")
+		return "", NewError(http.StatusBadRequest, "new password must be at least 6 characters")
 	}
 	if !utils.CheckPassword(actor.PasswordHash, currentPassword) {
-		return NewError(http.StatusBadRequest, "current password is incorrect")
+		return "", NewError(http.StatusBadRequest, "current password is incorrect")
 	}
 	hash, err := utils.HashPassword(newPassword)
 	if err != nil {
-		return WrapError(http.StatusInternalServerError, "failed to hash password", err)
+		return "", WrapError(http.StatusInternalServerError, "failed to hash password", err)
 	}
-	if _, err := models.UpdateUserFields(ctx, s.DB, actor.ID, map[string]any{
+	updated, err := models.UpdateUserFields(ctx, s.DB, actor.ID, map[string]any{
 		"password_hash": hash,
-	}); err != nil {
-		return WrapError(http.StatusInternalServerError, "failed to update password", err)
+		"token_version": gorm.Expr("token_version + 1"),
+	})
+	if err != nil {
+		return "", WrapError(http.StatusInternalServerError, "failed to update password", err)
 	}
-	return nil
+	token, err := utils.GenerateToken(s.Cfg.JWTSecret, updated.ID, updated.Email, updated.Role, updated.TokenVersion)
+	if err != nil {
+		return "", WrapError(http.StatusInternalServerError, "failed to generate token", err)
+	}
+	return token, nil
 }
 
 func (s *AuthService) ForgotPassword(ctx context.Context, email string) (string, error) {
@@ -259,12 +269,16 @@ func (s *AuthService) ResetPassword(ctx context.Context, email, code, newPasswor
 	}
 	if _, err := models.UpdateUserFields(ctx, s.DB, tok.UserID, map[string]any{
 		"password_hash": hash,
+		"token_version": gorm.Expr("token_version + 1"),
 	}); err != nil {
 		return WrapError(http.StatusInternalServerError, "failed to update password", err)
 	}
 
 	now := time.Now()
-	s.DB.WithContext(ctx).Model(&tok).Update("used_at", &now)
+	s.DB.WithContext(ctx).
+		Model(&models.PasswordResetToken{}).
+		Where("user_id = ? AND used_at IS NULL", tok.UserID).
+		Update("used_at", &now)
 	return nil
 }
 
@@ -274,7 +288,7 @@ func (s *AuthService) buildSession(ctx context.Context, user *models.User) (*Aut
 		return nil, WrapError(http.StatusInternalServerError, "failed to load permissions", err)
 	}
 
-	token, err := utils.GenerateToken(s.Cfg.JWTSecret, user.ID, user.Email, user.Role)
+	token, err := utils.GenerateToken(s.Cfg.JWTSecret, user.ID, user.Email, user.Role, user.TokenVersion)
 	if err != nil {
 		return nil, WrapError(http.StatusInternalServerError, "failed to generate token", err)
 	}

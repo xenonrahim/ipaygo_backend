@@ -148,7 +148,7 @@ func RateLimitAndIPBlock(db *gorm.DB) gin.HandlerFunc {
 		limit := parsePositiveInt(cfg.GlobalRpm, 120) + parsePositiveInt(cfg.BurstLimit, 20)
 
 		switch path {
-		case "/api/auth/login", "/api/auth/register", "/api/auth/forgot-password":
+		case "/api/auth/login", "/api/auth/register", "/api/auth/forgot-password", "/api/auth/reset-password":
 			bucketName = "auth"
 			limit = parsePositiveInt(cfg.AuthLimit, 10)
 		case "/api/payments/initiate", "/api/payments/demo":

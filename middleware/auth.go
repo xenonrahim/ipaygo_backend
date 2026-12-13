@@ -34,8 +34,8 @@ func AuthRequired(cfg *config.Config, db *gorm.DB) gin.HandlerFunc {
 		}
 
 		user, err := models.FindUserByID(c.Request.Context(), db, claims.UserID)
-		if err != nil || user == nil || !user.IsActive {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "user not found or inactive"})
+		if err != nil || user == nil || !user.IsActive || claims.TokenVersion != user.TokenVersion {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "user not found, inactive, or session invalidated"})
 			return
 		}
 
