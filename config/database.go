@@ -2,8 +2,12 @@ package config
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 
 	"backend/models"
@@ -104,6 +108,7 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		&models.UserNotification{},
 		&models.Aggregator{},
 		&models.UpstreamErrorLog{},
+		&models.UpstreamWebhookLog{},
 		&models.DeveloperConfig{},
 		&models.PaymentSession{},
 	); err != nil {
@@ -194,12 +199,33 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 
 	// --- Default MFS providers ---
 	defaultProviders := []models.MFSProviderSetting{
-		{Code: "bkash", Name: "bKash", IsActive: true, P2PEnabled: true, P2CEnabled: true, P2AEnabled: true},
-		{Code: "nagad", Name: "Nagad", IsActive: true, P2PEnabled: true, P2CEnabled: true, P2AEnabled: true},
-		{Code: "rocket", Name: "Rocket", IsActive: true, P2PEnabled: true, P2CEnabled: true, P2AEnabled: true},
+		{Code: "bkash", Name: "bKash", IsActive: true, PersonalEnabled: true, MerchantEnabled: true, AgentEnabled: true},
+		{Code: "nagad", Name: "Nagad", IsActive: true, PersonalEnabled: true, MerchantEnabled: true, AgentEnabled: true},
+		{Code: "rocket", Name: "Rocket", IsActive: true, PersonalEnabled: true, MerchantEnabled: true, AgentEnabled: true},
 	}
 	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultProviders).Error; err != nil {
 		return fmt.Errorf("seed mfs providers: %w", err)
+	}
+
+	// Migrate legacy p2p/p2c/p2a type codes to personal/merchant/agent.
+	for _, tbl := range []struct{ table, col string }{
+		{"mfs_accounts", "account_type"},
+		{"payment_sessions", "mfs_type"},
+		{"balance_transactions", "mfs_type"},
+		{"role_mfs_charges", "mfs_type"},
+		{"user_mfs_charges", "mfs_type"},
+		{"partner_agent_mfs_charges", "mfs_type"},
+	} {
+		db.Exec("UPDATE "+tbl.table+" SET "+tbl.col+" = CASE "+tbl.col+" WHEN 'p2p' THEN 'personal' WHEN 'p2c' THEN 'merchant' WHEN 'p2a' THEN 'agent' ELSE "+tbl.col+" END WHERE "+tbl.col+" IN ('p2p', 'p2c', 'p2a')")
+	}
+
+	// One TrxID can only back one in-flight or completed payment. Created
+	// best-effort: if old data already has duplicates, the app still starts and
+	// the check in the payment controller keeps protecting new submissions.
+	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_payment_sessions_active_trx
+		ON payment_sessions (UPPER(trx_id))
+		WHERE trx_id <> '' AND status IN ('verifying', 'completed')`).Error; err != nil {
+		log.Printf("warning: could not create unique TrxID index (duplicate TrxIDs in existing data?): %v", err)
 	}
 
 	// --- Default role charges & commissions ---
@@ -219,7 +245,18 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		return fmt.Errorf("count users: %w", err)
 	}
 	if userCount == 0 {
-		hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+		// Seed accounts get SEED_PASSWORD if set, otherwise a random password that is
+		// printed once to the server log. Never a fixed, well-known password.
+		seedPassword := strings.TrimSpace(os.Getenv("SEED_PASSWORD"))
+		if len(seedPassword) < 10 {
+			b := make([]byte, 12)
+			if _, err := rand.Read(b); err != nil {
+				return fmt.Errorf("generate seed password: %w", err)
+			}
+			seedPassword = base64.RawURLEncoding.EncodeToString(b)
+		}
+		log.Printf("seeded default accounts (admin@gateway.local etc.) with password: %s — change it after first login", seedPassword)
+		hash, err := bcrypt.GenerateFromPassword([]byte(seedPassword), bcrypt.DefaultCost)
 		if err != nil {
 			return fmt.Errorf("hash default password: %w", err)
 		}

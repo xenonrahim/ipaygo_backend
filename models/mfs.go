@@ -16,9 +16,9 @@ const (
 	MFSNagad  = "nagad"
 	MFSRocket = "rocket"
 
-	MFSTypeP2P = "p2p"
-	MFSTypeP2C = "p2c"
-	MFSTypeP2A = "p2a"
+	MFSTypePersonal = "personal"
+	MFSTypeMerchant = "merchant"
+	MFSTypeAgent    = "agent"
 )
 
 var (
@@ -40,7 +40,7 @@ func IsValidMFSProvider(p string) bool {
 
 func IsValidMFSType(t string) bool {
 	switch t {
-	case MFSTypeP2P, MFSTypeP2C, MFSTypeP2A:
+	case MFSTypePersonal, MFSTypeMerchant, MFSTypeAgent:
 		return true
 	default:
 		return false
@@ -49,39 +49,39 @@ func IsValidMFSType(t string) bool {
 
 // MFSChannelLimits holds per-SIM default limits for a single channel (Personal, Merchant, or Agent).
 type MFSChannelLimits struct {
-	P2PMinAmount  float64
-	P2PMaxAmount  float64
-	P2PDailyLimit float64
-	P2CMinAmount  float64
-	P2CMaxAmount  float64
-	P2CDailyLimit float64
-	P2AMinAmount  float64
-	P2AMaxAmount  float64
-	P2ADailyLimit float64
+	PersonalMinAmount  float64
+	PersonalMaxAmount  float64
+	PersonalDailyLimit float64
+	MerchantMinAmount  float64
+	MerchantMaxAmount  float64
+	MerchantDailyLimit float64
+	AgentMinAmount     float64
+	AgentMaxAmount     float64
+	AgentDailyLimit    float64
 }
 
 // MFSProviderSetting stores operator metadata, custom logo, channel availability, per-channel limits, and active status.
 type MFSProviderSetting struct {
-	Code          string    `gorm:"primaryKey;size:16" json:"code"`
-	Name          string    `gorm:"size:64;not null" json:"name"`
-	LogoURL       string    `gorm:"column:logo_url;type:text;not null;default:''" json:"logo_url"`
-	IsActive      bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
-	P2PEnabled    bool      `gorm:"column:p2p_enabled;not null;default:true" json:"p2p_enabled"`
-	P2CEnabled    bool      `gorm:"column:p2c_enabled;not null;default:true" json:"p2c_enabled"`
-	P2AEnabled    bool      `gorm:"column:p2a_enabled;not null;default:true" json:"p2a_enabled"`
-	MinAmount     float64   `gorm:"column:min_amount;not null;default:10" json:"min_amount"`
-	MaxAmount     float64   `gorm:"column:max_amount;not null;default:25000" json:"max_amount"`
-	DailyLimit    float64   `gorm:"column:daily_limit;not null;default:200000" json:"daily_limit"`
-	P2PMinAmount  float64   `gorm:"column:p2p_min_amount;not null;default:10" json:"p2p_min_amount"`
-	P2PMaxAmount  float64   `gorm:"column:p2p_max_amount;not null;default:25000" json:"p2p_max_amount"`
-	P2PDailyLimit float64   `gorm:"column:p2p_daily_limit;not null;default:200000" json:"p2p_daily_limit"`
-	P2CMinAmount  float64   `gorm:"column:p2c_min_amount;not null;default:10" json:"p2c_min_amount"`
-	P2CMaxAmount  float64   `gorm:"column:p2c_max_amount;not null;default:25000" json:"p2c_max_amount"`
-	P2CDailyLimit float64   `gorm:"column:p2c_daily_limit;not null;default:200000" json:"p2c_daily_limit"`
-	P2AMinAmount  float64   `gorm:"column:p2a_min_amount;not null;default:10" json:"p2a_min_amount"`
-	P2AMaxAmount  float64   `gorm:"column:p2a_max_amount;not null;default:25000" json:"p2a_max_amount"`
-	P2ADailyLimit float64   `gorm:"column:p2a_daily_limit;not null;default:200000" json:"p2a_daily_limit"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	Code               string    `gorm:"primaryKey;size:16" json:"code"`
+	Name               string    `gorm:"size:64;not null" json:"name"`
+	LogoURL            string    `gorm:"column:logo_url;type:text;not null;default:''" json:"logo_url"`
+	IsActive           bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
+	PersonalEnabled    bool      `gorm:"column:p2p_enabled;not null;default:true" json:"personal_enabled"`
+	MerchantEnabled    bool      `gorm:"column:p2c_enabled;not null;default:true" json:"merchant_enabled"`
+	AgentEnabled       bool      `gorm:"column:p2a_enabled;not null;default:true" json:"agent_enabled"`
+	MinAmount          float64   `gorm:"column:min_amount;not null;default:10" json:"min_amount"`
+	MaxAmount          float64   `gorm:"column:max_amount;not null;default:25000" json:"max_amount"`
+	DailyLimit         float64   `gorm:"column:daily_limit;not null;default:200000" json:"daily_limit"`
+	PersonalMinAmount  float64   `gorm:"column:p2p_min_amount;not null;default:10" json:"personal_min_amount"`
+	PersonalMaxAmount  float64   `gorm:"column:p2p_max_amount;not null;default:25000" json:"personal_max_amount"`
+	PersonalDailyLimit float64   `gorm:"column:p2p_daily_limit;not null;default:200000" json:"personal_daily_limit"`
+	MerchantMinAmount  float64   `gorm:"column:p2c_min_amount;not null;default:10" json:"merchant_min_amount"`
+	MerchantMaxAmount  float64   `gorm:"column:p2c_max_amount;not null;default:25000" json:"merchant_max_amount"`
+	MerchantDailyLimit float64   `gorm:"column:p2c_daily_limit;not null;default:200000" json:"merchant_daily_limit"`
+	AgentMinAmount     float64   `gorm:"column:p2a_min_amount;not null;default:10" json:"agent_min_amount"`
+	AgentMaxAmount     float64   `gorm:"column:p2a_max_amount;not null;default:25000" json:"agent_max_amount"`
+	AgentDailyLimit    float64   `gorm:"column:p2a_daily_limit;not null;default:200000" json:"agent_daily_limit"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 func (MFSProviderSetting) TableName() string { return "mfs_providers" }
@@ -103,12 +103,12 @@ func normalizeLimitTriple(minV, maxV, dailyV, fbMin, fbMax, fbDaily float64) (fl
 func (p MFSProviderSetting) ChannelDefaultLimits(accountType string) (float64, float64, float64) {
 	fbMin, fbMax, fbDaily := normalizeLimitTriple(p.MinAmount, p.MaxAmount, p.DailyLimit, 10, 25000, 200000)
 	switch strings.ToLower(strings.TrimSpace(accountType)) {
-	case MFSTypeP2C:
-		return normalizeLimitTriple(p.P2CMinAmount, p.P2CMaxAmount, p.P2CDailyLimit, fbMin, fbMax, fbDaily)
-	case MFSTypeP2A:
-		return normalizeLimitTriple(p.P2AMinAmount, p.P2AMaxAmount, p.P2ADailyLimit, fbMin, fbMax, fbDaily)
+	case MFSTypeMerchant:
+		return normalizeLimitTriple(p.MerchantMinAmount, p.MerchantMaxAmount, p.MerchantDailyLimit, fbMin, fbMax, fbDaily)
+	case MFSTypeAgent:
+		return normalizeLimitTriple(p.AgentMinAmount, p.AgentMaxAmount, p.AgentDailyLimit, fbMin, fbMax, fbDaily)
 	default:
-		return normalizeLimitTriple(p.P2PMinAmount, p.P2PMaxAmount, p.P2PDailyLimit, fbMin, fbMax, fbDaily)
+		return normalizeLimitTriple(p.PersonalMinAmount, p.PersonalMaxAmount, p.PersonalDailyLimit, fbMin, fbMax, fbDaily)
 	}
 }
 
@@ -120,38 +120,38 @@ func ListMFSProviders(ctx context.Context, db *gorm.DB) ([]MFSProviderSetting, e
 	return rows, nil
 }
 
-func UpsertMFSProvider(ctx context.Context, db *gorm.DB, code, name, logoURL string, isActive, p2pEnabled, p2cEnabled, p2aEnabled bool, minAmount, maxAmount, dailyLimit float64, ch MFSChannelLimits) (*MFSProviderSetting, error) {
+func UpsertMFSProvider(ctx context.Context, db *gorm.DB, code, name, logoURL string, isActive, personalEnabled, merchantEnabled, agentEnabled bool, minAmount, maxAmount, dailyLimit float64, ch MFSChannelLimits) (*MFSProviderSetting, error) {
 	code = strings.ToLower(strings.TrimSpace(code))
 	name = strings.TrimSpace(name)
 	if code == "" || name == "" {
 		return nil, ErrInvalidMFS
 	}
 	minAmount, maxAmount, dailyLimit = normalizeLimitTriple(minAmount, maxAmount, dailyLimit, 10, 25000, 200000)
-	p2pMin, p2pMax, p2pDaily := normalizeLimitTriple(ch.P2PMinAmount, ch.P2PMaxAmount, ch.P2PDailyLimit, minAmount, maxAmount, dailyLimit)
-	p2cMin, p2cMax, p2cDaily := normalizeLimitTriple(ch.P2CMinAmount, ch.P2CMaxAmount, ch.P2CDailyLimit, minAmount, maxAmount, dailyLimit)
-	p2aMin, p2aMax, p2aDaily := normalizeLimitTriple(ch.P2AMinAmount, ch.P2AMaxAmount, ch.P2ADailyLimit, minAmount, maxAmount, dailyLimit)
+	personalMin, personalMax, personalDaily := normalizeLimitTriple(ch.PersonalMinAmount, ch.PersonalMaxAmount, ch.PersonalDailyLimit, minAmount, maxAmount, dailyLimit)
+	merchantMin, merchantMax, merchantDaily := normalizeLimitTriple(ch.MerchantMinAmount, ch.MerchantMaxAmount, ch.MerchantDailyLimit, minAmount, maxAmount, dailyLimit)
+	agentMin, agentMax, agentDaily := normalizeLimitTriple(ch.AgentMinAmount, ch.AgentMaxAmount, ch.AgentDailyLimit, minAmount, maxAmount, dailyLimit)
 
 	row := MFSProviderSetting{
-		Code:          code,
-		Name:          name,
-		LogoURL:       strings.TrimSpace(logoURL),
-		IsActive:      isActive,
-		P2PEnabled:    p2pEnabled,
-		P2CEnabled:    p2cEnabled,
-		P2AEnabled:    p2aEnabled,
-		MinAmount:     p2pMin,
-		MaxAmount:     p2pMax,
-		DailyLimit:    p2pDaily,
-		P2PMinAmount:  p2pMin,
-		P2PMaxAmount:  p2pMax,
-		P2PDailyLimit: p2pDaily,
-		P2CMinAmount:  p2cMin,
-		P2CMaxAmount:  p2cMax,
-		P2CDailyLimit: p2cDaily,
-		P2AMinAmount:  p2aMin,
-		P2AMaxAmount:  p2aMax,
-		P2ADailyLimit: p2aDaily,
-		UpdatedAt:     time.Now(),
+		Code:               code,
+		Name:               name,
+		LogoURL:            strings.TrimSpace(logoURL),
+		IsActive:           isActive,
+		PersonalEnabled:    personalEnabled,
+		MerchantEnabled:    merchantEnabled,
+		AgentEnabled:       agentEnabled,
+		MinAmount:          personalMin,
+		MaxAmount:          personalMax,
+		DailyLimit:         personalDaily,
+		PersonalMinAmount:  personalMin,
+		PersonalMaxAmount:  personalMax,
+		PersonalDailyLimit: personalDaily,
+		MerchantMinAmount:  merchantMin,
+		MerchantMaxAmount:  merchantMax,
+		MerchantDailyLimit: merchantDaily,
+		AgentMinAmount:     agentMin,
+		AgentMaxAmount:     agentMax,
+		AgentDailyLimit:    agentDaily,
+		UpdatedAt:          time.Now(),
 	}
 	if err := db.WithContext(ctx).Save(&row).Error; err != nil {
 		return nil, err
@@ -170,7 +170,7 @@ type MFSAccount struct {
 	ID          int64     `gorm:"primaryKey" json:"id"`
 	UserID      int64     `gorm:"column:user_id;index;not null" json:"user_id"`
 	Provider    string    `gorm:"size:16;not null" json:"provider"`
-	AccountType string    `gorm:"column:account_type;size:16;not null;default:'p2p'" json:"account_type"`
+	AccountType string    `gorm:"column:account_type;size:16;not null;default:'personal'" json:"account_type"`
 	Number      string    `gorm:"size:24;uniqueIndex;not null" json:"number"`
 	Label       string    `gorm:"size:64;not null;default:''" json:"label"`
 	Status      string    `gorm:"size:16;not null;default:'approved'" json:"status"`
@@ -223,7 +223,7 @@ func CreateMFSAccount(ctx context.Context, db *gorm.DB, userID int64, provider, 
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	accountType = strings.ToLower(strings.TrimSpace(accountType))
 	if accountType == "" {
-		accountType = MFSTypeP2P
+		accountType = MFSTypePersonal
 	}
 	number = NormalizeMFSNumber(number)
 	if !IsValidMFSProvider(provider) || !IsValidMFSType(accountType) || !IsValidMFSNumber(provider, number) {

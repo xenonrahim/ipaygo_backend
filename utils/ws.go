@@ -7,15 +7,21 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 type WSClient struct {
-	conn net.Conn
-	mu   sync.Mutex
+	conn      net.Conn
+	mu        sync.Mutex
+	done      chan struct{}
+	closeOnce sync.Once
 }
+
+// Done is closed once the peer disconnects (or the connection is closed).
+func (c *WSClient) Done() <-chan struct{} { return c.done }
 
 func (c *WSClient) SendJSON(v any) error {
 	payload, err := json.Marshal(v)
@@ -58,7 +64,10 @@ func (c *WSClient) writeFrame(opcode byte, payload []byte) error {
 }
 
 func (c *WSClient) Close() {
-	_ = c.conn.Close()
+	c.closeOnce.Do(func() {
+		_ = c.conn.Close()
+		close(c.done)
+	})
 }
 
 type WSHub struct {
@@ -79,6 +88,12 @@ func (h *WSHub) Add(room string, c *WSClient) {
 		h.rooms[room] = make(map[*WSClient]struct{})
 	}
 	h.rooms[room][c] = struct{}{}
+	// Drop the client from the room as soon as it disconnects, instead of
+	// waiting for the next failed write (which may never come).
+	go func() {
+		<-c.Done()
+		h.Remove(room, c)
+	}()
 }
 
 func (h *WSHub) Remove(room string, c *WSClient) {
@@ -109,6 +124,32 @@ func (h *WSHub) Broadcast(room string, v any) {
 }
 
 func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*WSClient, error) {
+	return UpgradeWebSocketWithProtocol(w, r, "")
+}
+
+// BearerTokenFromWSProtocol reads a token a browser sent as
+// new WebSocket(url, ["bearer", token]). Browsers cannot set an Authorization
+// header on WebSockets, and a token in the URL would end up in access logs.
+func BearerTokenFromWSProtocol(r *http.Request) string {
+	var parts []string
+	for _, h := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, p := range strings.Split(h, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	for i := 0; i+1 < len(parts); i++ {
+		if strings.EqualFold(parts[i], "bearer") {
+			return parts[i+1]
+		}
+	}
+	return ""
+}
+
+// UpgradeWebSocketWithProtocol upgrades the connection and, when protocol is
+// non-empty, confirms that subprotocol to the client.
+func UpgradeWebSocketWithProtocol(w http.ResponseWriter, r *http.Request, protocol string) (*WSClient, error) {
 	key := r.Header.Get("Sec-WebSocket-Key")
 	if key == "" {
 		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
@@ -130,7 +171,11 @@ func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*WSClient, error)
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
+		"Sec-WebSocket-Accept: " + accept + "\r\n"
+	if protocol != "" {
+		resp += "Sec-WebSocket-Protocol: " + protocol + "\r\n"
+	}
+	resp += "\r\n"
 	if _, err := buf.WriteString(resp); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -140,9 +185,11 @@ func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*WSClient, error)
 		return nil, err
 	}
 
-	client := &WSClient{conn: conn}
-	// Drain client frames (ping/close) in background.
+	client := &WSClient{conn: conn, done: make(chan struct{})}
+	// Drain client frames (ping/close) in background; a read error means the
+	// peer is gone, so close the client and let the hub forget it.
 	go func() {
+		defer client.Close()
 		tmp := make([]byte, 512)
 		for {
 			if _, err := conn.Read(tmp); err != nil {

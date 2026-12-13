@@ -70,8 +70,12 @@ type PasswordResetToken struct {
 	Code      string     `gorm:"size:16;not null"`
 	ExpiresAt time.Time  `gorm:"column:expires_at;not null"`
 	UsedAt    *time.Time `gorm:"column:used_at"`
+	Attempts  int        `gorm:"column:attempts;not null;default:0"`
 	CreatedAt time.Time  `json:"created_at"`
 }
+
+// MaxPasswordResetAttempts is how many wrong codes a reset token survives.
+const MaxPasswordResetAttempts = 5
 
 func (PasswordResetToken) TableName() string { return "password_reset_tokens" }
 

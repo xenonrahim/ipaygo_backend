@@ -3,6 +3,7 @@ package controllers
 import (
 	"fmt"
 	"html"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -212,46 +213,52 @@ func (ac *AuthController) ForgotPassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email is required"})
 		return
 	}
-	code, err := ac.Service.ForgotPassword(c.Request.Context(), req.Email)
-	if err != nil {
-		status, msg := services.HTTPStatusAndMessage(err)
-		c.JSON(status, gin.H{"error": msg})
-		return
+
+	// The same answer is given whether or not the email exists, so this endpoint
+	// cannot be used to discover which emails have accounts.
+	generic := gin.H{
+		"ok":         true,
+		"email_sent": true,
+		"message":    "If an account exists for this email, a reset code has been sent (valid for 15 minutes).",
 	}
-	if ac.DB != nil {
-		if smtpCfg, err := utils.LoadSMTPConfig(c.Request.Context(), ac.DB); err == nil && smtpCfg.Enabled {
-			html := fmt.Sprintf(
-				`<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
-					<h2 style="margin:0 0 12px;color:#0f172a;">Password Reset Code</h2>
-					<p style="color:#475569;line-height:1.6;">Use the 6-digit verification code below to reset your password (valid for 15 minutes):</p>
-					<div style="margin:18px 0;padding:14px 18px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;font-family:monospace;font-size:24px;font-weight:700;letter-spacing:6px;text-align:center;color:#0f172a;">%s</div>
-					<p style="color:#64748b;font-size:12px;">If you did not request a password reset, you can safely ignore this email.</p>
-				</div>`,
-				code,
-			)
-			if sendErr := utils.SendEmail(smtpCfg, req.Email, "Password Reset Code", html); sendErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to send reset email: " + sendErr.Error()})
-				return
-			}
-			c.JSON(http.StatusOK, gin.H{
-				"ok":         true,
-				"email_sent": true,
-				"message":    "Reset code sent to your email (valid for 15 minutes).",
-			})
-			return
-		}
-	}
-	if gin.Mode() == gin.ReleaseMode {
+
+	smtpCfg, smtpErr := utils.LoadSMTPConfig(c.Request.Context(), ac.DB)
+	smtpReady := ac.DB != nil && smtpErr == nil && smtpCfg.Enabled
+	if !smtpReady {
+		// The reset code is never put in the HTTP response: that would let anyone
+		// reset any account. Without email delivery, an admin must reset it.
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"error": "Email delivery is not configured. Please contact an administrator to reset your password.",
 		})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"ok":         true,
-		"message":    "Reset code generated (valid for 15 minutes).",
-		"reset_code": code,
-	})
+
+	code, err := ac.Service.ForgotPassword(c.Request.Context(), req.Email)
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		if status == http.StatusNotFound || status == http.StatusForbidden {
+			c.JSON(http.StatusOK, generic)
+			return
+		}
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+
+	body := fmt.Sprintf(
+		`<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
+			<h2 style="margin:0 0 12px;color:#0f172a;">Password Reset Code</h2>
+			<p style="color:#475569;line-height:1.6;">Use the 6-digit verification code below to reset your password (valid for 15 minutes):</p>
+			<div style="margin:18px 0;padding:14px 18px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;font-family:monospace;font-size:24px;font-weight:700;letter-spacing:6px;text-align:center;color:#0f172a;">%s</div>
+			<p style="color:#64748b;font-size:12px;">If you did not request a password reset, you can safely ignore this email.</p>
+		</div>`,
+		code,
+	)
+	if sendErr := utils.SendEmail(smtpCfg, req.Email, "Password Reset Code", body); sendErr != nil {
+		log.Printf("forgot-password: failed to send reset email: %v", sendErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to send reset email, please try again later"})
+		return
+	}
+	c.JSON(http.StatusOK, generic)
 }
 
 type resetPasswordRequest struct {

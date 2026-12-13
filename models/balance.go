@@ -305,7 +305,7 @@ func resolveMove(ctx context.Context, db *gorm.DB, u User, amount float64, metho
 	var counterpartyCommPct float64
 	haveCounterpartyRate := false
 
-	if strings.TrimSpace(mfsNumber) != "" {
+	if isDeposit && strings.TrimSpace(mfsNumber) != "" {
 		acc, owner, err := FindMFSByNumber(ctx, db, mfsNumber)
 		if err != nil {
 			return nil, err
@@ -351,6 +351,43 @@ func resolveMove(ctx context.Context, db *gorm.DB, u User, amount float64, metho
 	spec.Commission = round2(amount * commPct / 100)
 	spec.AdminProfit = round2(spec.Charge - spec.Commission)
 	return spec, nil
+}
+
+// AssignTransactionMFS binds a selected system MFS SIM to an existing transaction and
+// recalculates counterparty_id, commission_amount, and admin_profit from the SIM owner's rates.
+func AssignTransactionMFS(ctx context.Context, db *gorm.DB, txnID, mfsAccountID int64) error {
+	var acc MFSAccount
+	if err := db.WithContext(ctx).First(&acc, mfsAccountID).Error; err != nil {
+		return err
+	}
+	var owner User
+	if err := db.WithContext(ctx).First(&owner, acc.UserID).Error; err != nil {
+		return err
+	}
+	var bt BalanceTransaction
+	if err := db.WithContext(ctx).First(&bt, txnID).Error; err != nil {
+		return err
+	}
+
+	updates := map[string]any{
+		"mfs_account_id": acc.ID,
+	}
+	if owner.ID != bt.UserID {
+		cpRates, err := ResolveEffectiveRates(ctx, db, owner, acc.Provider, acc.AccountType)
+		if err != nil {
+			return err
+		}
+		commPct := cpRates.WithdrawCommissionPct
+		if bt.Kind == TxnDeposit {
+			commPct = cpRates.DepositCommissionPct
+		}
+		commission := round2(bt.Amount * commPct / 100)
+		adminProfit := round2(bt.ChargeAmount - commission)
+		updates["counterparty_id"] = owner.ID
+		updates["commission_amount"] = commission
+		updates["admin_profit"] = adminProfit
+	}
+	return db.WithContext(ctx).Model(&BalanceTransaction{}).Where("id = ?", txnID).Updates(updates).Error
 }
 
 // postMirrors applies the opposite settlement to the counterparty cash point

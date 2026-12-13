@@ -2,7 +2,10 @@ package routes
 
 import (
 	"context"
+	"log"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"backend/config"
@@ -16,7 +19,20 @@ import (
 )
 
 func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
+	// GIN_MODE may come from .env (loaded after gin's own init), so apply it here.
+	switch m := strings.ToLower(strings.TrimSpace(os.Getenv("GIN_MODE"))); m {
+	case gin.ReleaseMode, gin.DebugMode, gin.TestMode:
+		gin.SetMode(m)
+	}
 	router := gin.Default()
+	// gin trusts every proxy by default, which lets any client spoof its IP via
+	// X-Forwarded-For. Only the proxies configured in TRUSTED_PROXIES are trusted.
+	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatalf("invalid TRUSTED_PROXIES: %v", err)
+	}
+	if cfg.TrustedPlatform == "cloudflare" {
+		router.TrustedPlatform = gin.PlatformCloudflare
+	}
 	router.Use(middleware.CORS(cfg.CORSAllowedOrigins))
 
 	router.GET("/ping", func(c *gin.Context) {
@@ -41,29 +57,29 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		})
 	})
 
+	wsHub := utils.NewWSHub()
 	authSvc := &services.AuthService{Cfg: cfg, DB: db}
 	userSvc := &services.UserService{DB: db}
 	roleSvc := &services.RoleService{DB: db}
-	balanceSvc := &services.BalanceService{DB: db}
+	balanceSvc := &services.BalanceService{DB: db, Hub: wsHub}
 	mfsSvc := &services.MFSService{DB: db}
 	chargeSvc := &services.ChargeService{DB: db}
 
-	wsHub := utils.NewWSHub()
 	authCtrl := &controllers.AuthController{Service: authSvc, DB: db}
 	userCtrl := &controllers.UserController{Service: userSvc, DB: db}
 	roleCtrl := &controllers.RoleController{Service: roleSvc}
-	balanceCtrl := &controllers.BalanceController{Service: balanceSvc, DB: db, Hub: wsHub}
+	balanceCtrl := &controllers.BalanceController{Service: balanceSvc, DB: db, Hub: wsHub, Cfg: cfg}
 	mfsCtrl := &controllers.MFSController{Service: mfsSvc}
 	chargeCtrl := &controllers.ChargeController{Service: chargeSvc}
 	rateLimitCtrl := &controllers.RateLimitController{DB: db}
 	envCtrl := &controllers.EnvironmentController{DB: db}
-	gatewayCtrl := &controllers.GatewayController{DB: db}
+	gatewayCtrl := &controllers.GatewayController{DB: db, Hub: wsHub}
 	brandCtrl := &controllers.BrandController{DB: db}
 	noticeCtrl := &controllers.NoticeController{DB: db}
 	userNotifCtrl := &controllers.UserNotificationController{DB: db}
 	smtpCtrl := &controllers.SMTPController{DB: db}
 	developerCtrl := &controllers.DeveloperController{DB: db}
-	paymentCtrl := &controllers.PaymentController{DB: db, Hub: wsHub}
+	paymentCtrl := &controllers.PaymentController{DB: db, Hub: wsHub, Balance: balanceSvc}
 
 	api := router.Group("/api")
 	api.Use(middleware.RateLimitAndIPBlock(db))
@@ -81,7 +97,21 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		api.POST("/payments/session/:token/submit", paymentCtrl.SubmitSession)
 		api.POST("/developers/verify", developerCtrl.VerifyKey)
 		api.GET("/ws/payments/:token", paymentCtrl.StreamWS)
+
+		// Host-to-Host (H2H) Merchant Payment API (authenticated via X-API-Key)
+		h2h := api.Group("/h2h")
+		{
+			h2h.GET("/methods", paymentCtrl.H2HListMethods)
+			h2h.POST("/payments/initiate", paymentCtrl.H2HInitiate)
+			h2h.POST("/payments/submit", paymentCtrl.H2HSubmit)
+			h2h.POST("/payments/:token/submit", paymentCtrl.H2HSubmit)
+			h2h.GET("/payments/:token", paymentCtrl.H2HGetSession)
+			h2h.POST("/withdrawals", paymentCtrl.H2HCreateWithdrawal)
+			h2h.GET("/transactions/:reference", paymentCtrl.H2HGetTransactionStatus)
+		}
 		api.GET("/ws/transactions", balanceCtrl.StreamTransactionsWS)
+		api.POST("/gateway/webhook", gatewayCtrl.ReceiveAggregatorWebhook)
+		api.POST("/gateway/webhook/:code", gatewayCtrl.ReceiveAggregatorWebhook)
 
 		protected := api.Group("")
 		protected.Use(middleware.AuthRequired(cfg, db))
@@ -139,6 +169,11 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.GET("/users/:id/mfs", mfsCtrl.List)
 			protected.POST("/users/:id/mfs", mfsCtrl.Add)
 			protected.GET("/mfs/lookup", middleware.RequireAnyPermission("transactions:create", "transactions:read"), mfsCtrl.Lookup)
+			protected.GET("/mfs/:id/balance", mfsCtrl.CheckBalance)
+			protected.GET("/mfs/:id/status", mfsCtrl.CheckStatus)
+			protected.GET("/mfs/:id/history", mfsCtrl.GetHistory)
+			protected.POST("/mfs/:id/transfer", middleware.RequireAnyPermission("balance:manage", "roles:manage", "transactions:approve"), mfsCtrl.TransferTransaction)
+			protected.POST("/mfs/:id/cash-out", middleware.RequireAnyPermission("balance:manage", "roles:manage", "transactions:approve"), mfsCtrl.CashOut)
 			protected.PATCH("/mfs/:id", mfsCtrl.Toggle)
 			protected.PATCH("/mfs/:id/limits", mfsCtrl.UpdateLimits)
 			protected.DELETE("/mfs/:id", mfsCtrl.Delete)
@@ -163,6 +198,9 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.PATCH("/gateway/aggregators/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.UpdateAggregator)
 			protected.DELETE("/gateway/aggregators/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.DeleteAggregator)
 			protected.POST("/gateway/aggregators/:id/test", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.TestAggregator)
+			protected.POST("/gateway/aggregators/:id/webhook", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ConfigureAggregatorWebhook)
+			protected.GET("/gateway/webhook-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ListUpstreamWebhookLogs)
+			protected.DELETE("/gateway/webhook-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ClearUpstreamWebhookLogs)
 			protected.GET("/gateway/error-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ListUpstreamErrorLogs)
 			protected.DELETE("/gateway/error-logs/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.DeleteUpstreamErrorLog)
 			protected.DELETE("/gateway/error-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ClearUpstreamErrorLogs)

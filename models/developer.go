@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -68,6 +69,15 @@ func GetOrCreateDeveloperConfig(ctx context.Context, db *gorm.DB, userID int64) 
 		return nil, err
 	}
 	return &row, nil
+}
+
+// IsSecretAPIKey reports whether a stored key is a secret (server-side) key.
+// Older rows without a keyType are recognised by their sk_ prefix.
+func IsSecretAPIKey(keyType, value string) bool {
+	if keyType != "" {
+		return keyType == "secret"
+	}
+	return strings.HasPrefix(value, "sk_")
 }
 
 // GetMerchantAuthorizedKey returns the merchant's authorized key for the given mode (or active mode).

@@ -2,7 +2,6 @@ package models
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"gorm.io/gorm"
@@ -18,7 +17,7 @@ type PaymentSession struct {
 	Reference     string    `gorm:"size:48;not null;default:''" json:"reference"`
 	Amount        float64   `gorm:"not null" json:"amount"`
 	Method        string    `gorm:"size:24;not null" json:"method"`
-	MFSType       string    `gorm:"column:mfs_type;size:16;not null;default:'p2p'" json:"mfs_type"`
+	MFSType       string    `gorm:"column:mfs_type;size:16;not null;default:'personal'" json:"mfs_type"`
 	MFSNumber     string    `gorm:"column:mfs_number;size:32;not null;default:''" json:"mfs_number"`
 	MFSAccountID  *int64    `gorm:"column:mfs_account_id" json:"mfs_account_id,omitempty"`
 	Note          string    `gorm:"type:text;not null;default:''" json:"note"`
@@ -37,33 +36,34 @@ func NewPaymentToken() string {
 	return "pay_" + randHex(10)
 }
 
-func FindActiveMFSForChannel(ctx context.Context, db *gorm.DB, provider, mfsType string) (*MFSAccount, error) {
-	var acc MFSAccount
-	q := db.WithContext(ctx).
-		Where("provider = ? AND is_active = ? AND (status = ? OR status = '')", provider, true, MFSStatusApproved)
+func FindActiveMFSListForChannel(ctx context.Context, db *gorm.DB, provider, mfsType string) ([]MFSAccount, error) {
+	var rows []MFSAccount
+	base := db.WithContext(ctx).
+		Where("provider = ? AND is_active = ? AND (status = ? OR status = '')", provider, true, MFSStatusApproved).
+		Order("id ASC")
+
 	if mfsType != "" {
-		var typed MFSAccount
-		if err := q.Where("account_type = ?", mfsType).Order("id ASC").First(&typed).Error; err == nil {
-			return &typed, nil
+		if err := base.Where("account_type = ?", mfsType).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		if len(rows) > 0 {
+			return rows, nil
 		}
 	}
-	err := db.WithContext(ctx).
+
+	if err := db.WithContext(ctx).
 		Where("provider = ? AND is_active = ? AND (status = ? OR status = '')", provider, true, MFSStatusApproved).
 		Order("id ASC").
-		First(&acc).Error
-	if err == nil {
-		return &acc, nil
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	// Fallback to any active approved MFS account in test mode
-	err = db.WithContext(ctx).
-		Where("is_active = ? AND (status = ? OR status = '')", true, MFSStatusApproved).
-		Order("id ASC").
-		First(&acc).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
+	return rows, nil
+}
+
+func FindActiveMFSForChannel(ctx context.Context, db *gorm.DB, provider, mfsType string) (*MFSAccount, error) {
+	rows, err := FindActiveMFSListForChannel(ctx, db, provider, mfsType)
+	if err != nil || len(rows) == 0 {
+		return nil, err
 	}
-	return &acc, err
+	return &rows[0], nil
 }

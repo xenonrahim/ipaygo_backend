@@ -15,18 +15,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// ExtractClientIP resolves the caller's IP address, respecting reverse-proxy headers.
+// ExtractClientIP returns the caller's IP address. Forwarding headers
+// (X-Forwarded-For / X-Real-IP) are honoured only when the request came through a
+// proxy listed in TRUSTED_PROXIES (see routes.SetupRouter); otherwise anyone could
+// fake their IP and slip past rate limits, IP blocks and merchant IP whitelists.
 func ExtractClientIP(c *gin.Context) string {
-	if xff := strings.TrimSpace(c.GetHeader("X-Forwarded-For")); xff != "" {
-		if parts := strings.Split(xff, ","); len(parts) > 0 {
-			if ip := strings.TrimSpace(parts[0]); ip != "" {
-				return ip
-			}
-		}
-	}
-	if xri := strings.TrimSpace(c.GetHeader("X-Real-IP")); xri != "" {
-		return xri
-	}
 	return strings.TrimSpace(c.ClientIP())
 }
 

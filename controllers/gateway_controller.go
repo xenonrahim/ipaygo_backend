@@ -1,8 +1,14 @@
 package controllers
 
 import (
+	"log"
+	"errors"
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -10,15 +16,18 @@ import (
 	"strings"
 	"time"
 
+	"backend/middleware"
 	"backend/models"
 	"backend/services"
+	"backend/utils"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
 type GatewayController struct {
-	DB *gorm.DB
+	DB  *gorm.DB
+	Hub *utils.WSHub
 }
 
 const defaultRoutingJSON = `{"autoForward":true,"routingMode":"primary_failover"}`
@@ -379,6 +388,318 @@ func (gc *GatewayController) DeleteUpstreamErrorLog(c *gin.Context) {
 func (gc *GatewayController) ClearUpstreamErrorLogs(c *gin.Context) {
 	if err := gc.DB.WithContext(c.Request.Context()).Where("1 = 1").Delete(&models.UpstreamErrorLog{}).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to clear error logs"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+type configureWebhookReq struct {
+	WebhookURL    string   `json:"webhook_url"`
+	WebhookEvents []string `json:"webhook_events"`
+}
+
+// ConfigureAggregatorWebhook pushes webhook_url + webhook_events to the upstream aggregator
+// via POST /api/user/webhook and saves the settings on the aggregator record.
+func (gc *GatewayController) ConfigureAggregatorWebhook(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregator id"})
+		return
+	}
+	var agg models.Aggregator
+	if err := gc.DB.WithContext(c.Request.Context()).First(&agg, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "aggregator not found"})
+		return
+	}
+
+	var req configureWebhookReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook payload"})
+		return
+	}
+
+	webhookURL := strings.TrimSpace(req.WebhookURL)
+	events := make([]string, 0, len(req.WebhookEvents))
+	for _, ev := range req.WebhookEvents {
+		ev = strings.TrimSpace(ev)
+		if ev != "" {
+			events = append(events, ev)
+		}
+	}
+	if len(events) == 0 {
+		events = []string{"txn_success"}
+	}
+
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"webhook_url":    webhookURL,
+		"webhook_events": events,
+	})
+	endpoint := strings.TrimRight(agg.BaseURL, "/") + "/api/user/webhook"
+	upReq, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregator url: " + err.Error()})
+		return
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("Accept", "application/json")
+	if agg.MemberID != "" {
+		upReq.Header.Set("member-id", agg.MemberID)
+	}
+	if agg.APISecret != "" {
+		upReq.Header.Set("access-key", agg.APISecret)
+	}
+	if agg.APIKey != "" {
+		upReq.Header.Set("public-key", agg.APIKey)
+	}
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(upReq)
+	if err != nil {
+		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, 0, err.Error(), string(bodyBytes), "")
+		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream request failed: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		parsed = string(raw)
+	}
+	if resp.StatusCode >= 400 {
+		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode), string(bodyBytes), string(raw))
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error":       fmt.Sprintf("upstream rejected webhook configuration (HTTP %d)", resp.StatusCode),
+			"http_status": resp.StatusCode,
+			"response":    parsed,
+		})
+		return
+	}
+
+	eventsJSON, _ := json.Marshal(events)
+	agg.WebhookURL = webhookURL
+	agg.WebhookEventsJSON = string(eventsJSON)
+	agg.WebhookEvents = events
+	agg.UpdatedAt = time.Now()
+	if err := gc.DB.WithContext(c.Request.Context()).Save(&agg).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "configured upstream, but failed to save locally"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":         true,
+		"aggregator": agg,
+		"response":   parsed,
+	})
+}
+
+func verifyHMACSHA256Signature(secret string, rawBody []byte, sigHeader string) bool {
+	if secret == "" || sigHeader == "" {
+		return false
+	}
+	sigHex := strings.TrimPrefix(strings.TrimSpace(sigHeader), "sha256=")
+	got, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(rawBody)
+	expected := mac.Sum(nil)
+	return hmac.Equal(got, expected)
+}
+
+// ReceiveAggregatorWebhook handles incoming event-driven callbacks from upstream aggregators.
+func (gc *GatewayController) ReceiveAggregatorWebhook(c *gin.Context) {
+	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, 2<<20))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read body"})
+		return
+	}
+
+	code := models.NormalizeCode(c.Param("code"))
+	sigHeader := c.GetHeader("X-Signature")
+
+	var aggs []models.Aggregator
+	if code != "" {
+		_ = gc.DB.WithContext(c.Request.Context()).Where("LOWER(code) = ?", code).Find(&aggs).Error
+	} else {
+		_ = gc.DB.WithContext(c.Request.Context()).Where("active = ?", true).Find(&aggs).Error
+	}
+
+	sigValid := false
+	matchedCode := code
+	for _, a := range aggs {
+		if verifyHMACSHA256Signature(a.APISecret, rawBody, sigHeader) {
+			sigValid = true
+			if matchedCode == "" {
+				matchedCode = a.Code
+			}
+			break
+		}
+	}
+	if matchedCode == "" && len(aggs) > 0 {
+		matchedCode = aggs[0].Code
+	}
+
+	var payload struct {
+		Event     string  `json:"event"`
+		Status    string  `json:"status"`
+		TrxID     string  `json:"trxid"`
+		Reference string  `json:"reference"`
+		OrderID   string  `json:"order_id"`
+		MSISDN    string  `json:"msisdn"`
+		SimNumber string  `json:"sim_number"`
+		Amount    float64 `json:"amount"`
+	}
+	_ = json.Unmarshal(rawBody, &payload)
+	msisdn := strings.TrimSpace(payload.MSISDN)
+	if msisdn == "" {
+		msisdn = strings.TrimSpace(payload.SimNumber)
+	}
+	orderRef := strings.TrimSpace(payload.OrderID)
+	if orderRef == "" {
+		orderRef = strings.TrimSpace(payload.Reference)
+	}
+
+	ctx := c.Request.Context()
+	logEntry := models.UpstreamWebhookLog{
+		AggregatorCode: matchedCode,
+		Event:          strings.TrimSpace(payload.Event),
+		SignatureValid: sigValid,
+		TrxID:          strings.TrimSpace(payload.TrxID),
+		OrderID:        orderRef,
+		MSISDN:         msisdn,
+		Amount:         payload.Amount,
+		SourceIP:       middleware.ExtractClientIP(c),
+		Payload:        string(rawBody),
+		CreatedAt:      time.Now(),
+	}
+	_ = gc.DB.WithContext(ctx).Create(&logEntry).Error
+
+	// Complete matching PaymentSession when aggregator reports success/approval,
+	// broadcast live completion over WebSocket to the gateway page, and dispatch merchant webhook.
+	evLower := strings.ToLower(strings.TrimSpace(payload.Event))
+	stLower := strings.ToLower(strings.TrimSpace(payload.Status))
+	isFailure := strings.Contains(evLower, "fail") || strings.Contains(evLower, "reject") ||
+		stLower == "failed" || stLower == "rejected"
+	isSuccess := !isFailure && (strings.Contains(evLower, "success") ||
+		strings.Contains(evLower, "complet") ||
+		strings.Contains(evLower, "approv") ||
+		strings.Contains(evLower, "deposit") ||
+		strings.Contains(evLower, "cash_in") ||
+		strings.Contains(evLower, "payment") ||
+		stLower == "completed" || stLower == "success" || stLower == "approved")
+
+	// Only a correctly signed callback from a configured aggregator may complete a
+	// payment; otherwise anyone could POST a fake "success" and credit a merchant.
+	if sigValid && isSuccess {
+		var sess models.PaymentSession
+		matched := false
+		q := gc.DB.WithContext(ctx).Where("status IN ?", []string{"initiated", "verifying"})
+		if orderRef != "" {
+			if err := q.Where("reference = ? OR token = ?", orderRef, orderRef).First(&sess).Error; err == nil {
+				matched = true
+			}
+		}
+		if !matched && logEntry.TrxID != "" {
+			if err := gc.DB.WithContext(ctx).
+				Where("status IN ? AND trx_id = ?", []string{"initiated", "verifying"}, logEntry.TrxID).
+				First(&sess).Error; err == nil {
+				matched = true
+			}
+		}
+		if !matched && msisdn != "" && payload.Amount > 0 {
+			if err := gc.DB.WithContext(ctx).
+				Where("status IN ? AND mfs_number = ? AND amount = ?", []string{"initiated", "verifying"}, msisdn, payload.Amount).
+				Order("id DESC").
+				First(&sess).Error; err == nil {
+				matched = true
+			}
+		}
+
+		trxID := logEntry.TrxID
+		if trxID == "" {
+			trxID = sess.TrxID
+		}
+		if matched {
+			if sess.TransactionID > 0 {
+				note := "Aggregator webhook verified"
+				if trxID != "" {
+					note += " · TrxID: " + trxID
+				}
+				if _, _, err := models.ApproveTransaction(ctx, gc.DB, sess.TransactionID, sess.MerchantID, note); err != nil {
+					// Only treat it as completed if the ledger row really is completed
+					// (e.g. an admin approved it already); never on a failed approval.
+					var bt models.BalanceTransaction
+					if !errors.Is(err, models.ErrNotPending) ||
+						gc.DB.WithContext(ctx).Select("id, status").First(&bt, sess.TransactionID).Error != nil ||
+						bt.Status != models.StatusCompleted {
+						log.Printf("aggregator webhook: could not settle txn %d for session %s: %v", sess.TransactionID, sess.Token, err)
+						matched = false
+					}
+				}
+			}
+		}
+
+		if matched {
+			_ = gc.DB.WithContext(ctx).Model(&models.PaymentSession{}).
+				Where("id = ?", sess.ID).
+				Updates(map[string]any{
+					"status":     "completed",
+					"trx_id":     trxID,
+					"updated_at": time.Now(),
+				}).Error
+
+			if gc.Hub != nil {
+				gc.Hub.Broadcast(sess.Token, gin.H{
+					"type":         "status",
+					"status":       "completed",
+					"trx_id":       trxID,
+					"reference":    sess.Reference,
+					"redirect_url": sess.RedirectURL,
+				})
+				gc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+			}
+
+			services.DispatchMerchantWebhook(gc.DB, sess.MerchantID, "deposit.completed", map[string]any{
+				"token":      sess.Token,
+				"reference":  sess.Reference,
+				"amount":     sess.Amount,
+				"currency":   "BDT",
+				"method":     sess.Method,
+				"mfs_type":   sess.MFSType,
+				"mfs_number": sess.MFSNumber,
+				"trx_id":     trxID,
+				"status":     "completed",
+			}, sess.TestMode)
+		}
+	}
+
+	// Logged either way for debugging, but an unsigned/forged callback is refused
+	// so nothing downstream can ever treat it as a genuine upstream event.
+	if !sigValid {
+		c.JSON(http.StatusUnauthorized, gin.H{"ok": false, "error": "invalid signature"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":              true,
+		"event":           logEntry.Event,
+		"signature_valid": sigValid,
+	})
+}
+
+func (gc *GatewayController) ListUpstreamWebhookLogs(c *gin.Context) {
+	var logs []models.UpstreamWebhookLog
+	if err := gc.DB.WithContext(c.Request.Context()).Order("id DESC").Limit(100).Find(&logs).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load webhook logs"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"logs": logs})
+}
+
+func (gc *GatewayController) ClearUpstreamWebhookLogs(c *gin.Context) {
+	if err := gc.DB.WithContext(c.Request.Context()).Where("1 = 1").Delete(&models.UpstreamWebhookLog{}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to clear webhook logs"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})

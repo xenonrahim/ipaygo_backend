@@ -18,8 +18,11 @@ type Aggregator struct {
 	SimNumber     string    `gorm:"column:sim_number;size:32;not null;default:''" json:"sim_number"`
 	APIKey        string    `gorm:"column:api_key;type:text;not null;default:''" json:"api_key"`
 	APISecret     string    `gorm:"column:api_secret;type:text;not null;default:''" json:"api_secret"`
-	WebhookSecret string    `gorm:"column:webhook_secret;type:text;not null;default:''" json:"webhook_secret"`
-	ChannelsJSON  string    `gorm:"column:channels_json;type:text;not null;default:'[\"bkash\",\"nagad\",\"rocket\"]'" json:"-"`
+	WebhookSecret     string    `gorm:"column:webhook_secret;type:text;not null;default:''" json:"webhook_secret"`
+	WebhookURL        string    `gorm:"column:webhook_url;type:text;not null;default:''" json:"webhook_url"`
+	WebhookEventsJSON string    `gorm:"column:webhook_events_json;type:text;not null;default:'[\"txn_success\"]'" json:"-"`
+	WebhookEvents     []string  `gorm:"-" json:"webhook_events"`
+	ChannelsJSON      string    `gorm:"column:channels_json;type:text;not null;default:'[\"bkash\",\"nagad\",\"rocket\"]'" json:"-"`
 	Channels      []string  `gorm:"-" json:"channels"`
 	Priority      string    `gorm:"size:16;not null;default:'backup'" json:"priority"`
 	Active        bool      `gorm:"not null;default:true" json:"active"`
@@ -45,12 +48,35 @@ type UpstreamErrorLog struct {
 
 func (UpstreamErrorLog) TableName() string { return "upstream_error_logs" }
 
+// UpstreamWebhookLog records incoming callbacks pushed by upstream aggregators.
+type UpstreamWebhookLog struct {
+	ID             int64     `gorm:"primaryKey" json:"id"`
+	AggregatorCode string    `gorm:"size:48;index;not null;default:''" json:"aggregator_code"`
+	Event          string    `gorm:"size:48;index;not null;default:''" json:"event"`
+	SignatureValid bool      `gorm:"column:signature_valid;not null;default:false" json:"signature_valid"`
+	TrxID          string    `gorm:"column:trxid;size:64;index;not null;default:''" json:"trxid"`
+	OrderID        string    `gorm:"column:order_id;size:64;index;not null;default:''" json:"order_id"`
+	MSISDN         string    `gorm:"column:msisdn;size:32;not null;default:''" json:"msisdn"`
+	Amount         float64   `gorm:"not null;default:0" json:"amount"`
+	SourceIP       string    `gorm:"column:source_ip;size:64;not null;default:''" json:"source_ip"`
+	Payload        string    `gorm:"type:text;not null;default:''" json:"payload"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+func (UpstreamWebhookLog) TableName() string { return "upstream_webhook_logs" }
+
 func (a *Aggregator) AfterFind(tx *gorm.DB) error {
 	if a.ChannelsJSON != "" {
 		_ = json.Unmarshal([]byte(a.ChannelsJSON), &a.Channels)
 	}
 	if len(a.Channels) == 0 {
 		a.Channels = []string{"bkash", "nagad", "rocket"}
+	}
+	if a.WebhookEventsJSON != "" {
+		_ = json.Unmarshal([]byte(a.WebhookEventsJSON), &a.WebhookEvents)
+	}
+	if len(a.WebhookEvents) == 0 {
+		a.WebhookEvents = []string{"txn_success"}
 	}
 	return nil
 }

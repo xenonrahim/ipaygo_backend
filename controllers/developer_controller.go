@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 	"backend/middleware"
 	"backend/models"
+	"backend/utils"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -117,7 +117,7 @@ func (dc *DeveloperController) VerifyKey(c *gin.Context) {
 	}
 
 	var configs []models.DeveloperConfig
-	if err := dc.DB.WithContext(c.Request.Context()).Find(&configs).Error; err != nil {
+	if err := dc.DB.WithContext(c.Request.Context()).Where("strpos(keys_json, ?) > 0", apiKey).Find(&configs).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"valid": false, "error": "verification lookup failed"})
 		return
 	}
@@ -141,15 +141,22 @@ func (dc *DeveloperController) VerifyKey(c *gin.Context) {
 				_ = dc.DB.WithContext(c.Request.Context()).Select("id, name, email, role, is_active").First(&owner, cfg.UserID).Error
 
 				resp := gin.H{
-					"valid":          true,
-					"merchant_id":    cfg.UserID,
-					"merchant_name":  owner.Name,
-					"key_label":      k.Label,
-					"key_type":       k.KeyType,
-					"mode":           k.Mode,
-					"is_active":      owner.IsActive,
-					"authorized_key": models.GetMerchantAuthorizedKey(c.Request.Context(), dc.DB, cfg.UserID, k.Mode),
+					"valid":         true,
+					"merchant_id":   cfg.UserID,
+					"merchant_name": owner.Name,
+					"key_label":     k.Label,
+					"key_type":      k.KeyType,
+					"mode":          k.Mode,
+					"is_active":     owner.IsActive,
 				}
+
+				// Publishable / authorized keys are not secrets: confirm they are valid,
+				// but only the secret key may read the authorized key or payment data.
+				if !models.IsSecretAPIKey(k.KeyType, k.Value) {
+					c.JSON(http.StatusOK, resp)
+					return
+				}
+				resp["authorized_key"] = models.GetMerchantAuthorizedKey(c.Request.Context(), dc.DB, cfg.UserID, k.Mode)
 
 				ref := strings.TrimSpace(req.Reference)
 				tok := strings.TrimSpace(req.Token)
@@ -295,14 +302,9 @@ func (dc *DeveloperController) TestWebhook(c *gin.Context) {
 		httpReq.Header.Set(k, v)
 	}
 
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout: 3 * time.Second,
-			}).DialContext,
-		},
-	}
+	// The URL is supplied by the merchant, so only public internet addresses
+	// may be reached (no localhost, private LAN, Docker network or cloud metadata).
+	client := utils.NewPublicOnlyHTTPClient(5 * time.Second)
 	start := time.Now()
 	resp, reqErr := client.Do(httpReq)
 	latencyMs := time.Since(start).Milliseconds()

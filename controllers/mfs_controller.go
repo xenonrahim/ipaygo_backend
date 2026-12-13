@@ -37,24 +37,24 @@ type mfsLimitsRequest struct {
 }
 
 type mfsProviderRequest struct {
-	Name          string  `json:"name" binding:"required"`
-	LogoURL       string  `json:"logo_url"`
-	IsActive      bool    `json:"is_active"`
-	P2PEnabled    *bool   `json:"p2p_enabled"`
-	P2CEnabled    *bool   `json:"p2c_enabled"`
-	P2AEnabled    *bool   `json:"p2a_enabled"`
-	MinAmount     float64 `json:"min_amount"`
-	MaxAmount     float64 `json:"max_amount"`
-	DailyLimit    float64 `json:"daily_limit"`
-	P2PMinAmount  float64 `json:"p2p_min_amount"`
-	P2PMaxAmount  float64 `json:"p2p_max_amount"`
-	P2PDailyLimit float64 `json:"p2p_daily_limit"`
-	P2CMinAmount  float64 `json:"p2c_min_amount"`
-	P2CMaxAmount  float64 `json:"p2c_max_amount"`
-	P2CDailyLimit float64 `json:"p2c_daily_limit"`
-	P2AMinAmount  float64 `json:"p2a_min_amount"`
-	P2AMaxAmount  float64 `json:"p2a_max_amount"`
-	P2ADailyLimit float64 `json:"p2a_daily_limit"`
+	Name               string  `json:"name" binding:"required"`
+	LogoURL            string  `json:"logo_url"`
+	IsActive           bool    `json:"is_active"`
+	PersonalEnabled    *bool   `json:"personal_enabled"`
+	MerchantEnabled    *bool   `json:"merchant_enabled"`
+	AgentEnabled       *bool   `json:"agent_enabled"`
+	MinAmount          float64 `json:"min_amount"`
+	MaxAmount          float64 `json:"max_amount"`
+	DailyLimit         float64 `json:"daily_limit"`
+	PersonalMinAmount  float64 `json:"personal_min_amount"`
+	PersonalMaxAmount  float64 `json:"personal_max_amount"`
+	PersonalDailyLimit float64 `json:"personal_daily_limit"`
+	MerchantMinAmount  float64 `json:"merchant_min_amount"`
+	MerchantMaxAmount  float64 `json:"merchant_max_amount"`
+	MerchantDailyLimit float64 `json:"merchant_daily_limit"`
+	AgentMinAmount     float64 `json:"agent_min_amount"`
+	AgentMaxAmount     float64 `json:"agent_max_amount"`
+	AgentDailyLimit    float64 `json:"agent_daily_limit"`
 }
 
 func (mc *MFSController) ListProviders(c *gin.Context) {
@@ -73,19 +73,19 @@ func (mc *MFSController) UpsertProvider(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
 		return
 	}
-	p2p := req.P2PEnabled == nil || *req.P2PEnabled
-	p2c := req.P2CEnabled == nil || *req.P2CEnabled
-	p2a := req.P2AEnabled == nil || *req.P2AEnabled
-	row, err := mc.Service.UpsertProvider(c.Request.Context(), c.Param("code"), req.Name, req.LogoURL, req.IsActive, p2p, p2c, p2a, req.MinAmount, req.MaxAmount, req.DailyLimit, models.MFSChannelLimits{
-		P2PMinAmount:  req.P2PMinAmount,
-		P2PMaxAmount:  req.P2PMaxAmount,
-		P2PDailyLimit: req.P2PDailyLimit,
-		P2CMinAmount:  req.P2CMinAmount,
-		P2CMaxAmount:  req.P2CMaxAmount,
-		P2CDailyLimit: req.P2CDailyLimit,
-		P2AMinAmount:  req.P2AMinAmount,
-		P2AMaxAmount:  req.P2AMaxAmount,
-		P2ADailyLimit: req.P2ADailyLimit,
+	personal := req.PersonalEnabled == nil || *req.PersonalEnabled
+	merchant := req.MerchantEnabled == nil || *req.MerchantEnabled
+	agent := req.AgentEnabled == nil || *req.AgentEnabled
+	row, err := mc.Service.UpsertProvider(c.Request.Context(), c.Param("code"), req.Name, req.LogoURL, req.IsActive, personal, merchant, agent, req.MinAmount, req.MaxAmount, req.DailyLimit, models.MFSChannelLimits{
+		PersonalMinAmount:  req.PersonalMinAmount,
+		PersonalMaxAmount:  req.PersonalMaxAmount,
+		PersonalDailyLimit: req.PersonalDailyLimit,
+		MerchantMinAmount:  req.MerchantMinAmount,
+		MerchantMaxAmount:  req.MerchantMaxAmount,
+		MerchantDailyLimit: req.MerchantDailyLimit,
+		AgentMinAmount:     req.AgentMinAmount,
+		AgentMaxAmount:     req.AgentMaxAmount,
+		AgentDailyLimit:    req.AgentDailyLimit,
 	})
 	if err != nil {
 		status, msg := services.HTTPStatusAndMessage(err)
@@ -197,6 +197,97 @@ func (mc *MFSController) Delete(c *gin.Context) {
 // Lookup resolves an MFS number to its owner so requesters can confirm it.
 func (mc *MFSController) Lookup(c *gin.Context) {
 	res, err := mc.Service.Lookup(c.Request.Context(), c.Query("number"))
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+// CheckBalance queries the live upstream balance for a registered MFS number.
+func (mc *MFSController) CheckBalance(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	res, err := mc.Service.CheckBalance(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id)
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+// GetHistory queries the upstream transaction history for a registered MFS number.
+func (mc *MFSController) GetHistory(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	res, err := mc.Service.GetHistory(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id, limit, c.Query("trxid"))
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+// TransferTransaction executes a Send Money (personal) / Cash In (agent) transaction via upstream aggregator.
+func (mc *MFSController) TransferTransaction(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	var req services.MFSTransferRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid transfer payload"})
+		return
+	}
+	res, err := mc.Service.TransferTransaction(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id, req)
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+// CashOut executes a Cash Out (personal SIM) transaction via upstream aggregator.
+func (mc *MFSController) CashOut(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	var req services.MFSCashOutRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid cash out payload"})
+		return
+	}
+	res, err := mc.Service.CashOut(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id, req)
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+// CheckStatus queries the live upstream SIM/service status for a registered MFS number.
+func (mc *MFSController) CheckStatus(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	res, err := mc.Service.CheckStatus(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id)
 	if err != nil {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})

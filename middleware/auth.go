@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
@@ -27,21 +28,9 @@ func AuthRequired(cfg *config.Config, db *gorm.DB) gin.HandlerFunc {
 		}
 
 		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-		claims, err := utils.ParseToken(cfg.JWTSecret, tokenStr)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
-			return
-		}
-
-		user, err := models.FindUserByID(c.Request.Context(), db, claims.UserID)
-		if err != nil || user == nil || !user.IsActive || claims.TokenVersion != user.TokenVersion {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "user not found, inactive, or session invalidated"})
-			return
-		}
-
-		perms, err := models.GetRolePermissions(c.Request.Context(), db, user.Role)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "failed to load permissions"})
+		user, perms, status, msg := AuthenticateToken(c.Request.Context(), cfg, db, tokenStr)
+		if user == nil {
+			c.AbortWithStatusJSON(status, gin.H{"error": msg})
 			return
 		}
 
@@ -49,6 +38,24 @@ func AuthRequired(cfg *config.Config, db *gorm.DB) gin.HandlerFunc {
 		c.Set(ContextPermissionsKey, perms)
 		c.Next()
 	}
+}
+
+// AuthenticateToken validates a session JWT and returns the live user and its
+// permissions. On failure user is nil and status/msg describe the error.
+func AuthenticateToken(ctx context.Context, cfg *config.Config, db *gorm.DB, tokenStr string) (*models.User, []string, int, string) {
+	claims, err := utils.ParseToken(cfg.JWTSecret, strings.TrimSpace(tokenStr))
+	if err != nil {
+		return nil, nil, http.StatusUnauthorized, "invalid or expired token"
+	}
+	user, err := models.FindUserByID(ctx, db, claims.UserID)
+	if err != nil || user == nil || !user.IsActive || claims.TokenVersion != user.TokenVersion {
+		return nil, nil, http.StatusUnauthorized, "user not found, inactive, or session invalidated"
+	}
+	perms, err := models.GetRolePermissions(ctx, db, user.Role)
+	if err != nil {
+		return nil, nil, http.StatusInternalServerError, "failed to load permissions"
+	}
+	return user, perms, http.StatusOK, ""
 }
 
 func RequireAnyPermission(required ...string) gin.HandlerFunc {

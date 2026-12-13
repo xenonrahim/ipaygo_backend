@@ -13,7 +13,7 @@ import (
 
 var (
 	allMFSProviders = []string{"bkash", "nagad", "rocket"}
-	allMFSTypes     = []string{"p2p", "p2c", "p2a"}
+	allMFSTypes     = []string{"personal", "merchant", "agent"}
 )
 
 type PartnerLimitItem struct {
@@ -127,7 +127,7 @@ func (s *ChargeService) UpsertRoleMFSDefault(ctx context.Context, roleName, prov
 	row, err := models.UpsertRoleMFSCharge(ctx, s.DB, roleName, provider, mfsType, rates)
 	if err != nil {
 		if err == models.ErrInvalidMFS {
-			return nil, NewError(http.StatusBadRequest, "invalid provider or MFS type (p2p/p2c/p2a)")
+			return nil, NewError(http.StatusBadRequest, "invalid provider or MFS type (personal/merchant/agent)")
 		}
 		return nil, WrapError(http.StatusInternalServerError, "failed to save role MFS charge", err)
 	}
@@ -265,7 +265,7 @@ func (s *ChargeService) UpsertUserMFSCharge(ctx context.Context, actor *models.U
 	row, err := models.UpsertUserMFSCharge(ctx, s.DB, userID, provider, mfsType, rates)
 	if err != nil {
 		if err == models.ErrInvalidMFS {
-			return nil, NewError(http.StatusBadRequest, "invalid provider or MFS type (p2p/p2c/p2a)")
+			return nil, NewError(http.StatusBadRequest, "invalid provider or MFS type (personal/merchant/agent)")
 		}
 		return nil, WrapError(http.StatusInternalServerError, "failed to save user MFS charge", err)
 	}
@@ -324,7 +324,7 @@ func (s *ChargeService) UpsertPartnerAgentMFSCharge(ctx context.Context, actor *
 	row, err := models.UpsertRoleMFSCharge(ctx, s.DB, models.PartnerAgentRoleKey(partnerID), provider, mfsType, rates)
 	if err != nil {
 		if err == models.ErrInvalidMFS {
-			return nil, NewError(http.StatusBadRequest, "invalid provider or MFS type (p2p/p2c/p2a)")
+			return nil, NewError(http.StatusBadRequest, "invalid provider or MFS type (personal/merchant/agent)")
 		}
 		return nil, WrapError(http.StatusInternalServerError, "failed to save partner agent MFS charge", err)
 	}

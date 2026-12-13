@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"backend/config"
 	"backend/middleware"
 	"backend/models"
 	"backend/services"
@@ -21,6 +23,7 @@ type BalanceController struct {
 	Service *services.BalanceService
 	DB      *gorm.DB
 	Hub     *utils.WSHub
+	Cfg     *config.Config
 }
 
 func (bc *BalanceController) notifyAdminsForRequest(ctx context.Context, user *models.User, txn *models.TransactionView) {
@@ -478,7 +481,23 @@ func (bc *BalanceController) StreamTransactionsWS(c *gin.Context) {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
-	client, err := utils.UpgradeWebSocket(c.Writer, c.Request)
+	// Ledger events are for signed-in staff only. The browser sends its session
+	// token as the WebSocket subprotocol: new WebSocket(url, ["bearer", token]).
+	token := utils.BearerTokenFromWSProtocol(c.Request)
+	if token == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing session token"})
+		return
+	}
+	user, perms, status, msg := middleware.AuthenticateToken(c.Request.Context(), bc.Cfg, bc.DB, token)
+	if user == nil {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	if !slices.Contains(perms, "transactions:read") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
+		return
+	}
+	client, err := utils.UpgradeWebSocketWithProtocol(c.Writer, c.Request, "bearer")
 	if err != nil {
 		return
 	}

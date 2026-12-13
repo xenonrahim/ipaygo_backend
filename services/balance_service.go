@@ -5,14 +5,18 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
+	"time"
 
 	"backend/models"
+	"backend/utils"
 
 	"gorm.io/gorm"
 )
 
 type BalanceService struct {
-	DB *gorm.DB
+	DB  *gorm.DB
+	Hub *utils.WSHub
 }
 
 // MoveRequestInput is a requested deposit or withdrawal, possibly a draft.
@@ -97,6 +101,13 @@ func (s *BalanceService) createMove(ctx context.Context, actor *models.User, per
 		IdempotencyKey: input.IdempotencyKey,
 		AsDraft:        input.AsDraft,
 	}
+	var withdrawalSIM *models.MFSAccount
+	if !isDeposit && !input.AsDraft && models.IsValidMFSProvider(input.Method) && strings.TrimSpace(input.MFSNumber) != "" {
+		if sim, simErr := (&MFSService{DB: s.DB}).SelectWithdrawalSIM(ctx, input.Method, input.MFSType, input.Amount); simErr == nil && sim != nil {
+			withdrawalSIM = sim
+		}
+	}
+
 	var user *models.User
 	var txn *models.TransactionView
 	var err error
@@ -105,7 +116,98 @@ func (s *BalanceService) createMove(ctx context.Context, actor *models.User, per
 	} else {
 		user, txn, err = models.CreateWithdrawal(ctx, s.DB, in)
 	}
+	if err == nil && isDeposit && !input.AsDraft && txn != nil && txn.Status == models.StatusProcessing {
+		if bt, btErr := models.GetTransactionRow(ctx, s.DB, txn.ID); btErr == nil && bt.MFSAccountID != nil {
+			receiver := strings.TrimSpace(bt.MFSNumber)
+			if res, cashOutErr := (&MFSService{DB: s.DB}).TriggerDepositCashOut(ctx, *bt.MFSAccountID, bt.Amount, receiver); cashOutErr == nil && res != nil && res.Success {
+				if approvedUser, approvedTxn, approveErr := models.ApproveTransaction(ctx, s.DB, txn.ID, actor.ID, "Upstream cash_out TrxID: "+res.TrxID); approveErr == nil {
+					user, txn = approvedUser, approvedTxn
+				}
+			}
+		}
+	}
+	if err == nil && !isDeposit && !input.AsDraft && txn != nil && txn.Status == models.StatusProcessing {
+		DispatchMerchantWebhook(s.DB, txn.UserID, "withdrawal.requested", map[string]any{
+			"reference":     txn.Reference,
+			"amount":        txn.Amount,
+			"charge_amount": txn.ChargeAmount,
+			"method":        txn.Method,
+			"mfs_type":      txn.MFSType,
+			"mfs_number":    txn.MFSNumber,
+			"status":        txn.Status,
+		}, false)
+		if withdrawalSIM != nil {
+			_ = models.AssignTransactionMFS(ctx, s.DB, txn.ID, withdrawalSIM.ID)
+			go s.processWithdrawalPayout(txn.ID, actor.ID, withdrawalSIM.ID, input.Method, input.MFSType, strings.TrimSpace(input.MFSNumber), txn.Amount, txn.Reference)
+		}
+	}
 	return mapBalanceResult(user, txn, err)
+}
+
+func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, provider, mfsType, receiver string, amount float64, reference string) {
+	bg, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	mfsSvc := &MFSService{DB: s.DB}
+	usedSIMID := simID
+	var res *MFSTransferResult
+	var err error
+
+	tried := map[int64]bool{}
+	for attempt := 0; attempt < 3; attempt++ {
+		tried[usedSIMID] = true
+		res, err = mfsSvc.SendWithdrawalOnSIM(bg, usedSIMID, receiver, amount, reference)
+		if err == nil {
+			break
+		}
+		// Cache for usedSIMID was invalidated on failure; try failing over to another online SIM.
+		nextSIM, simErr := mfsSvc.SelectWithdrawalSIM(bg, provider, mfsType, amount)
+		if simErr != nil || nextSIM == nil || tried[nextSIM.ID] {
+			break
+		}
+		usedSIMID = nextSIM.ID
+		_ = models.AssignTransactionMFS(bg, s.DB, txnID, usedSIMID)
+	}
+
+	if err != nil {
+		// Keep the withdrawal held in processing/pending so an admin can retry or reject later.
+		_ = s.DB.WithContext(bg).Model(&models.BalanceTransaction{}).
+			Where("id = ?", txnID).
+			Update("note", "Pending admin retry: "+err.Error()).Error
+		if s.Hub != nil {
+			s.Hub.Broadcast("ledger", map[string]any{"type": "txn_updated"})
+		}
+		return
+	}
+
+	trxID := strings.TrimSpace(res.TrxID)
+	if mfsSvc.VerifyTransferInHistory(bg, usedSIMID, trxID, amount) {
+		if approvedUser, approvedTxn, appErr := models.ApproveTransaction(bg, s.DB, txnID, actorID, "Auto-verified payout · TrxID: "+trxID); appErr == nil && approvedTxn != nil {
+			balAfter := 0.0
+			if approvedUser != nil {
+				balAfter = approvedUser.Balance
+			}
+			DispatchMerchantWebhook(s.DB, approvedTxn.UserID, "withdrawal.completed", map[string]any{
+				"reference":     approvedTxn.Reference,
+				"amount":        approvedTxn.Amount,
+				"charge_amount": approvedTxn.ChargeAmount,
+				"method":        approvedTxn.Method,
+				"mfs_type":      approvedTxn.MFSType,
+				"mfs_number":    approvedTxn.MFSNumber,
+				"trx_id":        trxID,
+				"balance_after": balAfter,
+				"status":        approvedTxn.Status,
+			}, false)
+		}
+	} else {
+		_ = s.DB.WithContext(bg).Model(&models.BalanceTransaction{}).
+			Where("id = ?", txnID).
+			Update("note", "Transfer sent (TrxID: "+trxID+"), awaiting history match").Error
+	}
+
+	if s.Hub != nil {
+		s.Hub.Broadcast("ledger", map[string]any{"type": "txn_updated"})
+	}
 }
 
 // -------------------------------------------------------------------------
@@ -199,17 +301,84 @@ func (s *BalanceService) ownsRow(ctx context.Context, actor *models.User, row *m
 // -------------------------------------------------------------------------
 
 func (s *BalanceService) ApproveTransaction(ctx context.Context, actor *models.User, txnID int64, note string) (*models.User, *models.TransactionView, error) {
+	if row, err := models.GetTransactionRow(ctx, s.DB, txnID); err == nil && row != nil {
+		if row.Kind == models.TxnWithdrawal && models.IsValidMFSProvider(row.MFSProvider) && strings.TrimSpace(row.MFSNumber) != "" {
+			mfsAccID, res, err := (&MFSService{DB: s.DB}).ExecuteWithdrawalPayout(
+				ctx,
+				row.MFSProvider,
+				row.MFSType,
+				row.MFSNumber,
+				row.Amount,
+				row.Reference,
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			_ = models.AssignTransactionMFS(ctx, s.DB, txnID, mfsAccID)
+			if res != nil && strings.TrimSpace(res.TrxID) != "" {
+				trxNote := "Upstream transfer TrxID: " + strings.TrimSpace(res.TrxID)
+				if strings.TrimSpace(note) != "" {
+					note = strings.TrimSpace(note) + " · " + trxNote
+				} else {
+					note = trxNote
+				}
+			}
+		}
+	}
 	user, txn, err := models.ApproveTransaction(ctx, s.DB, txnID, actor.ID, note)
+	if err == nil && txn != nil {
+		ev := "deposit.completed"
+		if txn.Kind == models.TxnWithdrawal {
+			ev = "withdrawal.completed"
+		}
+		balAfter := 0.0
+		if user != nil {
+			balAfter = user.Balance
+		}
+		DispatchMerchantWebhook(s.DB, txn.UserID, ev, map[string]any{
+			"reference":     txn.Reference,
+			"amount":        txn.Amount,
+			"charge_amount": txn.ChargeAmount,
+			"method":        txn.Method,
+			"mfs_type":      txn.MFSType,
+			"mfs_number":    txn.MFSNumber,
+			"balance_after": balAfter,
+			"status":        txn.Status,
+		}, false)
+	}
 	return mapBalanceResult(user, txn, err)
 }
 
 func (s *BalanceService) RejectTransaction(ctx context.Context, actor *models.User, txnID int64, reason string) (*models.User, *models.TransactionView, error) {
 	user, txn, err := models.RejectTransaction(ctx, s.DB, txnID, actor.ID, reason)
+	if err == nil && txn != nil {
+		ev := "deposit.failed"
+		if txn.Kind == models.TxnWithdrawal {
+			ev = "withdrawal.failed"
+		}
+		DispatchMerchantWebhook(s.DB, txn.UserID, ev, map[string]any{
+			"reference": txn.Reference,
+			"amount":    txn.Amount,
+			"method":    txn.Method,
+			"mfs_type":  txn.MFSType,
+			"reason":    reason,
+			"status":    txn.Status,
+		}, false)
+	}
 	return mapBalanceResult(user, txn, err)
 }
 
 func (s *BalanceService) ReverseTransaction(ctx context.Context, actor *models.User, txnID int64, note string) (*models.User, *models.TransactionView, error) {
 	user, txn, err := models.ReverseTransaction(ctx, s.DB, txnID, actor.ID, note)
+	if err == nil && txn != nil {
+		DispatchMerchantWebhook(s.DB, txn.UserID, "reversal.created", map[string]any{
+			"reference": txn.Reference,
+			"amount":    txn.Amount,
+			"method":    txn.Method,
+			"note":      note,
+			"status":    txn.Status,
+		}, false)
+	}
 	return mapBalanceResult(user, txn, err)
 }
 

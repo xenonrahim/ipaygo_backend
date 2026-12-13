@@ -1,0 +1,209 @@
+package controllers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"backend/models"
+	"backend/services"
+
+	"github.com/gin-gonic/gin"
+)
+
+// Payment session statuses.
+const (
+	sessInitiated = "initiated"
+	sessVerifying = "verifying"
+	sessCompleted = "completed"
+	sessFailed    = "failed"
+)
+
+var trxIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{4,64}$`)
+
+var (
+	errTrxInvalid   = errors.New("transaction ID must be 4-64 letters or digits")
+	errTrxUsed      = errors.New("this transaction ID has already been used for another payment")
+	errSessBusy     = errors.New("this payment is already being verified")
+	errSessNotFound = errors.New("payment session not found")
+)
+
+// claimTrxForSession atomically moves a session from initiated/failed to verifying
+// with the given TrxID. It refuses a TrxID that another session is verifying or has
+// completed, and refuses a session that is already verifying, so the same payment can
+// never be settled twice.
+func (pc *PaymentController) claimTrxForSession(ctx context.Context, sess *models.PaymentSession, trxID string) error {
+	trxID = strings.TrimSpace(trxID)
+	if !trxIDPattern.MatchString(trxID) {
+		return errTrxInvalid
+	}
+	now := time.Now()
+	res := pc.DB.WithContext(ctx).Model(&models.PaymentSession{}).
+		Where("id = ? AND status IN ?", sess.ID, []string{sessInitiated, sessFailed}).
+		Where(`NOT EXISTS (SELECT 1 FROM payment_sessions p2
+			WHERE UPPER(p2.trx_id) = UPPER(?) AND p2.id <> ? AND p2.status IN ?)`,
+			trxID, sess.ID, []string{sessVerifying, sessCompleted}).
+		Updates(map[string]any{"trx_id": trxID, "status": sessVerifying, "updated_at": now})
+	if res.Error != nil {
+		// A unique-index violation means another session grabbed this TrxID first.
+		if strings.Contains(strings.ToLower(res.Error.Error()), "duplicate key") {
+			return errTrxUsed
+		}
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		var cur models.PaymentSession
+		if err := pc.DB.WithContext(ctx).First(&cur, sess.ID).Error; err != nil {
+			return errSessNotFound
+		}
+		*sess = cur
+		switch cur.Status {
+		case sessCompleted:
+			return nil // caller returns the completed session as-is
+		case sessVerifying:
+			return errSessBusy
+		default:
+			return errTrxUsed
+		}
+	}
+	sess.TrxID = trxID
+	sess.Status = sessVerifying
+	sess.UpdatedAt = now
+	return nil
+}
+
+func trxClaimHTTPStatus(err error) int {
+	switch {
+	case errors.Is(err, errTrxInvalid):
+		return http.StatusBadRequest
+	case errors.Is(err, errSessNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, errTrxUsed), errors.Is(err, errSessBusy):
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// verifyAndSettle runs in the background after a TrxID is submitted.
+//
+//   - Sandbox sessions are simulated: the checkout shows "completed" but no real
+//     money moves; the underlying ledger deposit is cancelled.
+//   - Live sessions are checked against the upstream aggregator history for the
+//     receiving SIM. Only a matching TrxID + amount approves the deposit.
+//     Not found -> session "failed" (customer may retry with the right TrxID).
+//     Upstream unreachable / no SIM on record -> stays "verifying" and admins are
+//     notified to review the pending deposit by hand.
+func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	if s.TestMode {
+		time.Sleep(1600 * time.Millisecond)
+		if s.TransactionID > 0 {
+			_, _, _ = models.CancelTransaction(ctx, pc.DB, s.TransactionID, s.MerchantID,
+				"Sandbox payment (TrxID "+s.TrxID+") — simulated, no real funds moved")
+		}
+		pc.setSessionStatus(ctx, s, sessCompleted)
+		return
+	}
+
+	if s.MFSAccountID == nil || *s.MFSAccountID == 0 {
+		pc.flagForManualReview(ctx, s, "no receiving SIM is linked to this payment")
+		return
+	}
+
+	mfs := &services.MFSService{DB: pc.DB}
+	found, upstreamErr := mfs.VerifyIncomingPayment(ctx, *s.MFSAccountID, s.TrxID, s.Amount)
+	if !found {
+		if upstreamErr != nil {
+			pc.flagForManualReview(ctx, s, "upstream verification failed: "+upstreamErr.Error())
+			return
+		}
+		pc.setSessionStatus(ctx, s, sessFailed)
+		return
+	}
+
+	if s.TransactionID > 0 {
+		_, _, err := models.ApproveTransaction(ctx, pc.DB, s.TransactionID, s.MerchantID,
+			"Auto-verified TrxID "+s.TrxID+" via upstream history")
+		if errors.Is(err, models.ErrNotPending) {
+			// Already settled by someone else: mirror what actually happened to
+			// the ledger row instead of assuming success.
+			var bt models.BalanceTransaction
+			if lerr := pc.DB.WithContext(ctx).Select("id, status").First(&bt, s.TransactionID).Error; lerr == nil && bt.Status == models.StatusCompleted {
+				pc.setSessionStatus(ctx, s, sessCompleted)
+			} else {
+				pc.setSessionStatus(ctx, s, sessFailed)
+			}
+			return
+		}
+		if err != nil {
+			log.Printf("payment %s: approve txn %d failed: %v", s.Token, s.TransactionID, err)
+			pc.flagForManualReview(ctx, s, "TrxID verified but ledger approval failed: "+err.Error())
+			return
+		}
+	}
+	pc.setSessionStatus(ctx, s, sessCompleted)
+}
+
+func (pc *PaymentController) flagForManualReview(ctx context.Context, s models.PaymentSession, reason string) {
+	log.Printf("payment %s needs manual review: %s", s.Token, reason)
+	var tid *int64
+	if s.TransactionID > 0 {
+		id := s.TransactionID
+		tid = &id
+	}
+	models.NotifyAdmins(ctx, pc.DB,
+		"Payment needs manual verification",
+		fmt.Sprintf("%s · ৳%.0f · TrxID %s — %s", s.Reference, s.Amount, s.TrxID, reason),
+		"warning", "/transactions", tid)
+}
+
+func (pc *PaymentController) setSessionStatus(ctx context.Context, s models.PaymentSession, status string) {
+	_ = pc.DB.WithContext(ctx).Model(&models.PaymentSession{}).Where("id = ?", s.ID).Updates(map[string]any{
+		"status":     status,
+		"updated_at": time.Now(),
+	}).Error
+	s.Status = status
+	switch status {
+	case sessCompleted:
+		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "deposit.completed", h2hPaymentPayload(s), s.TestMode)
+	case sessFailed:
+		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "deposit.failed", h2hPaymentPayload(s), s.TestMode)
+	}
+	if pc.Hub == nil {
+		return
+	}
+	pc.Hub.Broadcast(s.Token, gin.H{
+		"type":         "status",
+		"status":       status,
+		"trx_id":       s.TrxID,
+		"reference":    s.Reference,
+		"redirect_url": s.RedirectURL,
+	})
+	pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+}
+
+// startTrxVerification claims the TrxID and kicks off background verification.
+// It returns the (possibly refreshed) session.
+func (pc *PaymentController) startTrxVerification(ctx context.Context, sess *models.PaymentSession, trxID string) error {
+	if err := pc.claimTrxForSession(ctx, sess, trxID); err != nil {
+		return err
+	}
+	if sess.Status != sessVerifying {
+		return nil // already completed
+	}
+	if pc.Hub != nil {
+		pc.Hub.Broadcast(sess.Token, gin.H{"type": "status", "status": sessVerifying, "trx_id": sess.TrxID})
+		pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+	}
+	services.DispatchMerchantWebhook(pc.DB, sess.MerchantID, "payment.verifying", h2hPaymentPayload(*sess), sess.TestMode)
+	go pc.verifyAndSettle(*sess)
+	return nil
+}

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -227,6 +228,15 @@ func (s *AuthService) ForgotPassword(ctx context.Context, email string) (string,
 		return "", NewError(http.StatusForbidden, "account is inactive")
 	}
 
+	// At most 3 codes per email per 15 minutes; each code allows only a few
+	// guesses, so this caps how many guesses an attacker can ever get.
+	var recent int64
+	if err := s.DB.WithContext(ctx).Model(&models.PasswordResetToken{}).
+		Where("email = ? AND created_at > ?", cleanEmail, time.Now().Add(-15*time.Minute)).
+		Count(&recent).Error; err == nil && recent >= 3 {
+		return "", NewError(http.StatusTooManyRequests, "too many reset requests — please wait 15 minutes and try again")
+	}
+
 	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
 	if err != nil {
 		return "", WrapError(http.StatusInternalServerError, "failed to generate reset code", err)
@@ -254,12 +264,27 @@ func (s *AuthService) ResetPassword(ctx context.Context, email, code, newPasswor
 		return NewError(http.StatusBadRequest, "new password must be at least 6 characters")
 	}
 
+	// Only the newest live code for this email counts, and it dies after
+	// MaxPasswordResetAttempts wrong guesses, so a 6-digit code cannot be brute-forced.
 	var tok models.PasswordResetToken
 	err := s.DB.WithContext(ctx).
-		Where("email = ? AND code = ? AND used_at IS NULL AND expires_at > ?", cleanEmail, cleanCode, time.Now()).
+		Where("email = ? AND used_at IS NULL AND expires_at > ?", cleanEmail, time.Now()).
 		Order("id DESC").
 		First(&tok).Error
 	if err != nil {
+		return NewError(http.StatusBadRequest, "invalid or expired reset code")
+	}
+	if subtle.ConstantTimeCompare([]byte(tok.Code), []byte(cleanCode)) != 1 {
+		// Increment in SQL, then expire the code once the limit is reached, so
+		// parallel guesses cannot all read the same old attempt count.
+		db := s.DB.WithContext(ctx).Model(&models.PasswordResetToken{})
+		db.Where("id = ?", tok.ID).Update("attempts", gorm.Expr("attempts + 1"))
+		res := s.DB.WithContext(ctx).Model(&models.PasswordResetToken{}).
+			Where("id = ? AND attempts >= ? AND used_at IS NULL", tok.ID, models.MaxPasswordResetAttempts).
+			Update("used_at", time.Now())
+		if res.RowsAffected > 0 || tok.Attempts+1 >= models.MaxPasswordResetAttempts {
+			return NewError(http.StatusBadRequest, "too many wrong codes — request a new reset code")
+		}
 		return NewError(http.StatusBadRequest, "invalid or expired reset code")
 	}
 

@@ -1,9 +1,19 @@
 package services
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"math"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"backend/models"
 
@@ -43,8 +53,8 @@ func (s *MFSService) ListProviders(ctx context.Context) ([]models.MFSProviderSet
 	return rows, nil
 }
 
-func (s *MFSService) UpsertProvider(ctx context.Context, code, name, logoURL string, isActive, p2pEnabled, p2cEnabled, p2aEnabled bool, minAmount, maxAmount, dailyLimit float64, ch models.MFSChannelLimits) (*models.MFSProviderSetting, error) {
-	row, err := models.UpsertMFSProvider(ctx, s.DB, code, name, logoURL, isActive, p2pEnabled, p2cEnabled, p2aEnabled, minAmount, maxAmount, dailyLimit, ch)
+func (s *MFSService) UpsertProvider(ctx context.Context, code, name, logoURL string, isActive, personalEnabled, merchantEnabled, agentEnabled bool, minAmount, maxAmount, dailyLimit float64, ch models.MFSChannelLimits) (*models.MFSProviderSetting, error) {
+	row, err := models.UpsertMFSProvider(ctx, s.DB, code, name, logoURL, isActive, personalEnabled, merchantEnabled, agentEnabled, minAmount, maxAmount, dailyLimit, ch)
 	if errors.Is(err, models.ErrInvalidMFS) {
 		return nil, NewError(http.StatusBadRequest, "provider code and name are required")
 	}
@@ -89,7 +99,7 @@ func (s *MFSService) Add(ctx context.Context, actor *models.User, perms []string
 	acc, err := models.CreateMFSAccount(ctx, s.DB, targetID, provider, accountType, number, label, autoApprove, minAmount, maxAmount, dailyLimit)
 	switch {
 	case errors.Is(err, models.ErrInvalidMFS):
-		return nil, NewError(http.StatusBadRequest, "provider (bkash/nagad/rocket), type (p2p/p2c/p2a) and number are required")
+		return nil, NewError(http.StatusBadRequest, "provider (bkash/nagad/rocket), type (personal/merchant/agent) and number are required")
 	case errors.Is(err, models.ErrMFSOwnerRole):
 		return nil, NewError(http.StatusUnprocessableEntity, "only agents and partners can hold MFS numbers")
 	case errors.Is(err, models.ErrDuplicateMFS):
@@ -202,4 +212,931 @@ func (s *MFSService) Lookup(ctx context.Context, number string) (*MFSLookupResul
 			OwnerRole:   owner.Role,
 		}, nil
 	}
+}
+
+type MFSBalanceResult struct {
+	Success   bool    `json:"success"`
+	Balance   float64 `json:"balance"`
+	Bank      string  `json:"bank"`
+	MemberID  string  `json:"member_id"`
+	SimNumber string  `json:"sim_number"`
+	SimType   string  `json:"sim_type"`
+	Ready     bool    `json:"ready"`
+	Time      string  `json:"time"`
+}
+
+func canCheckMFSBalance(actor *models.User, perms []string, owner *models.User) bool {
+	if canManageMFSFor(actor, perms, owner.ID) {
+		return true
+	}
+	if actor != nil && owner.PartnerID != nil && *owner.PartnerID == actor.ID {
+		return true
+	}
+	for _, p := range perms {
+		if p == "users:read" || p == "agents:read" || p == "roles:manage" {
+			return true
+		}
+	}
+	return false
+}
+
+type MFSHistoryItem struct {
+	ID           int64   `json:"id"`
+	Operator     string  `json:"operator"`
+	AccountType  string  `json:"account_type"`
+	MSISDN       string  `json:"msisdn"`
+	TxnID        string  `json:"txn_id"`
+	Direction    string  `json:"direction"`
+	TxnType      string  `json:"txn_type"`
+	Amount       float64 `json:"amount"`
+	Fee          float64 `json:"fee"`
+	Counterparty string  `json:"counterparty"`
+	BalanceAfter float64 `json:"balance_after"`
+	Source       string  `json:"source"`
+	CreatedAt    int64   `json:"created_at"`
+}
+
+type MFSHistoryResult struct {
+	Success   bool             `json:"success"`
+	Bank      string           `json:"bank"`
+	Count     int              `json:"count"`
+	History   []MFSHistoryItem `json:"history"`
+	MemberID  string           `json:"member_id"`
+	SimNumber string           `json:"sim_number"`
+	SimType   string           `json:"sim_type"`
+}
+
+type MFSStatusResult struct {
+	Success   bool   `json:"success"`
+	Active    bool   `json:"active"`
+	Ready     bool   `json:"ready"`
+	Service   string `json:"service"`
+	Bank      string `json:"bank"`
+	MemberID  string `json:"member_id"`
+	SimNumber string `json:"sim_number"`
+	SimType   string `json:"sim_type"`
+	Time      string `json:"time"`
+}
+
+type MFSTransferRequest struct {
+	OrderID   string  `json:"order_id"`
+	Amount    float64 `json:"amount"`
+	Receiver  string  `json:"receiver"`
+	Reference string  `json:"reference"`
+}
+
+type MFSCashOutRequest struct {
+	Amount   float64 `json:"amount"`
+	Receiver string  `json:"receiver"`
+}
+
+type MFSTransferResult struct {
+	Success    bool    `json:"success"`
+	Bank       string  `json:"bank"`
+	SimType    string  `json:"sim_type"`
+	SimNumber  string  `json:"sim_number"`
+	Receiver   string  `json:"receiver"`
+	Amount     float64 `json:"amount"`
+	TrxID      string  `json:"trxid"`
+	Balance    float64 `json:"balance"`
+	Time       string  `json:"time"`
+	Fee        float64 `json:"fee"`
+	Commission float64 `json:"commission"`
+	OrderID    string  `json:"order_id"`
+}
+
+func (s *MFSService) prepareUpstreamMFSRequestByID(
+	ctx context.Context,
+	id int64,
+	method string,
+	pathWithQuery string,
+	body io.Reader,
+) (*models.MFSAccount, *models.Aggregator, *http.Request, string, error) {
+	acc, err := s.loadMFS(ctx, id)
+	if err != nil {
+		return nil, nil, nil, "", NewError(http.StatusNotFound, "cash point not found")
+	}
+	owner, err := models.FindUserByID(ctx, s.DB, acc.UserID)
+	if err != nil {
+		return nil, nil, nil, "", NewError(http.StatusNotFound, "owner not found")
+	}
+
+	agg, err := FindPrimaryActiveAggregator(ctx, s.DB)
+	if err != nil {
+		return nil, nil, nil, "", WrapError(http.StatusInternalServerError, "failed to load upstream aggregator", err)
+	}
+	if agg == nil {
+		return nil, nil, nil, "", NewError(http.StatusUnprocessableEntity, "no active upstream aggregator configured")
+	}
+
+	memberID := strings.TrimSpace(owner.UpstreamMemberID)
+	accessKey := strings.TrimSpace(owner.UpstreamAccessKey)
+	publicKey := strings.TrimSpace(owner.UpstreamPublicKey)
+	if memberID == "" || accessKey == "" || publicKey == "" {
+		memberID = strings.TrimSpace(agg.MemberID)
+		accessKey = strings.TrimSpace(agg.APISecret)
+		publicKey = strings.TrimSpace(agg.APIKey)
+	}
+	if memberID == "" || accessKey == "" || publicKey == "" {
+		return nil, nil, nil, "", NewError(http.StatusUnprocessableEntity, "upstream credentials are not configured")
+	}
+
+	simType := "personal"
+	if strings.EqualFold(acc.AccountType, models.MFSTypeAgent) {
+		simType = "agent"
+	}
+
+	endpoint := strings.TrimRight(agg.BaseURL, "/") + pathWithQuery
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return nil, nil, nil, "", NewError(http.StatusBadRequest, "invalid upstream url: "+err.Error())
+	}
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("member-id", memberID)
+	req.Header.Set("access-key", accessKey)
+	req.Header.Set("public-key", publicKey)
+	req.Header.Set("bank", strings.ToLower(strings.TrimSpace(acc.Provider)))
+	req.Header.Set("sim-type", simType)
+	req.Header.Set("sim-number", strings.TrimSpace(acc.Number))
+	return acc, agg, req, endpoint, nil
+}
+
+func (s *MFSService) prepareUpstreamMFSRequest(
+	ctx context.Context,
+	actor *models.User,
+	perms []string,
+	id int64,
+	method string,
+	pathWithQuery string,
+	body io.Reader,
+) (*models.Aggregator, *http.Request, string, error) {
+	acc, err := s.loadMFS(ctx, id)
+	if err != nil {
+		return nil, nil, "", NewError(http.StatusNotFound, "cash point not found")
+	}
+	owner, err := models.FindUserByID(ctx, s.DB, acc.UserID)
+	if err != nil {
+		return nil, nil, "", NewError(http.StatusNotFound, "owner not found")
+	}
+	if !canCheckMFSBalance(actor, perms, owner) {
+		return nil, nil, "", NewError(http.StatusForbidden, "not allowed")
+	}
+	_, agg, req, endpoint, err := s.prepareUpstreamMFSRequestByID(ctx, id, method, pathWithQuery, body)
+	return agg, req, endpoint, err
+}
+
+// CheckBalance queries the upstream aggregator's /api/gateway/balance endpoint for a registered MFS number.
+func (s *MFSService) CheckBalance(ctx context.Context, actor *models.User, perms []string, id int64) (*MFSBalanceResult, error) {
+	agg, req, endpoint, err := s.prepareUpstreamMFSRequest(ctx, actor, perms, id, http.MethodGet, "/api/gateway/balance", nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.doUpstreamBalanceGet(ctx, agg, req, endpoint)
+	if err == nil && res != nil {
+		SetCachedSIMBalance(id, res.Balance)
+	}
+	return res, err
+}
+
+func (s *MFSService) checkUpstreamBalanceByID(ctx context.Context, id int64) (*MFSBalanceResult, error) {
+	_, agg, req, endpoint, err := s.prepareUpstreamMFSRequestByID(ctx, id, http.MethodGet, "/api/gateway/balance", nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.doUpstreamBalanceGet(ctx, agg, req, endpoint)
+}
+
+func (s *MFSService) doUpstreamBalanceGet(ctx context.Context, agg *models.Aggregator, req *http.Request, endpoint string) (*MFSBalanceResult, error) {
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed struct {
+		MFSBalanceResult
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
+		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
+	}
+	if resp.StatusCode >= 400 || !parsed.Success {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream rejected balance check (HTTP %d)", resp.StatusCode)
+		}
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		status := http.StatusBadGateway
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			status = http.StatusUnprocessableEntity
+		}
+		return nil, NewError(status, msg)
+	}
+
+	return &parsed.MFSBalanceResult, nil
+}
+
+// GetHistory queries the upstream aggregator's /api/gateway/history endpoint for a registered MFS number.
+func (s *MFSService) GetHistory(ctx context.Context, actor *models.User, perms []string, id int64, limit int, trxid string) (*MFSHistoryResult, error) {
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 200 {
+		limit = 200
+	}
+	q := url.Values{}
+	q.Set("limit", strconv.Itoa(limit))
+	if strings.TrimSpace(trxid) != "" {
+		q.Set("trxid", strings.TrimSpace(trxid))
+	}
+	agg, req, endpoint, err := s.prepareUpstreamMFSRequest(ctx, actor, perms, id, http.MethodGet, "/api/gateway/history?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.doUpstreamHistoryGet(ctx, agg, req, endpoint)
+}
+
+func (s *MFSService) GetHistoryByID(ctx context.Context, id int64, limit int, trxid string) (*MFSHistoryResult, error) {
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 200 {
+		limit = 200
+	}
+	q := url.Values{}
+	q.Set("limit", strconv.Itoa(limit))
+	if strings.TrimSpace(trxid) != "" {
+		q.Set("trxid", strings.TrimSpace(trxid))
+	}
+	_, agg, req, endpoint, err := s.prepareUpstreamMFSRequestByID(ctx, id, http.MethodGet, "/api/gateway/history?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.doUpstreamHistoryGet(ctx, agg, req, endpoint)
+}
+
+func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggregator, req *http.Request, endpoint string) (*MFSHistoryResult, error) {
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var parsed struct {
+		MFSHistoryResult
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
+		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
+	}
+	if resp.StatusCode >= 400 || !parsed.Success {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream rejected history check (HTTP %d)", resp.StatusCode)
+		}
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		status := http.StatusBadGateway
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			status = http.StatusUnprocessableEntity
+		}
+		return nil, NewError(status, msg)
+	}
+
+	return &parsed.MFSHistoryResult, nil
+}
+
+func (s *MFSService) executeUpstreamMFSPost(
+	ctx context.Context,
+	actor *models.User,
+	perms []string,
+	id int64,
+	action string,
+	path string,
+	payload any,
+) (*MFSTransferResult, error) {
+	bodyBytes, _ := json.Marshal(payload)
+	agg, req, endpoint, err := s.prepareUpstreamMFSRequest(
+		ctx,
+		actor,
+		perms,
+		id,
+		http.MethodPost,
+		path,
+		bytes.NewReader(bodyBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return s.doUpstreamMFSPost(ctx, agg, req, endpoint, action, bodyBytes)
+}
+
+func (s *MFSService) executeUpstreamMFSPostByID(
+	ctx context.Context,
+	id int64,
+	action string,
+	path string,
+	payload any,
+) (*MFSTransferResult, error) {
+	bodyBytes, _ := json.Marshal(payload)
+	_, agg, req, endpoint, err := s.prepareUpstreamMFSRequestByID(
+		ctx,
+		id,
+		http.MethodPost,
+		path,
+		bytes.NewReader(bodyBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return s.doUpstreamMFSPost(ctx, agg, req, endpoint, action, bodyBytes)
+}
+
+func (s *MFSService) doUpstreamMFSPost(
+	ctx context.Context,
+	agg *models.Aggregator,
+	req *http.Request,
+	endpoint string,
+	action string,
+	bodyBytes []byte,
+) (*MFSTransferResult, error) {
+
+	client := &http.Client{Timeout: 25 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, 0, err.Error(), string(bodyBytes), "")
+		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed struct {
+		MFSTransferResult
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, "non-JSON response", string(bodyBytes), string(raw))
+		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
+	}
+	if resp.StatusCode >= 400 || !parsed.Success {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream rejected %s (HTTP %d)", action, resp.StatusCode)
+		}
+		RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, msg, string(bodyBytes), string(raw))
+		status := http.StatusBadGateway
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			status = http.StatusUnprocessableEntity
+		}
+		return nil, NewError(status, msg)
+	}
+
+	return &parsed.MFSTransferResult, nil
+}
+
+// TransferTransaction executes a Send Money (personal SIM) or Cash In (agent SIM) via /api/gateway/transfer_transaction.
+func (s *MFSService) TransferTransaction(ctx context.Context, actor *models.User, perms []string, id int64, payload MFSTransferRequest) (*MFSTransferResult, error) {
+	if actor == nil || (actor.Role != models.RoleAdmin && !canManageMFSFor(actor, perms, 0)) {
+		return nil, NewError(http.StatusForbidden, "admin permission required")
+	}
+	if payload.Amount <= 0 {
+		return nil, NewError(http.StatusBadRequest, "amount must be greater than 0")
+	}
+	payload.Receiver = strings.TrimSpace(payload.Receiver)
+	if payload.Receiver == "" {
+		return nil, NewError(http.StatusBadRequest, "receiver is required")
+	}
+	payload.OrderID = strings.TrimSpace(payload.OrderID)
+	payload.Reference = strings.TrimSpace(payload.Reference)
+
+	return s.executeUpstreamMFSPost(ctx, actor, perms, id, "transfer_transaction", "/api/gateway/transfer_transaction", payload)
+}
+
+// CashOut executes a Cash Out (personal SIM only) via /api/gateway/cash_out.
+func (s *MFSService) CashOut(ctx context.Context, actor *models.User, perms []string, id int64, payload MFSCashOutRequest) (*MFSTransferResult, error) {
+	if actor == nil || (actor.Role != models.RoleAdmin && !canManageMFSFor(actor, perms, 0)) {
+		return nil, NewError(http.StatusForbidden, "admin permission required")
+	}
+	if payload.Amount <= 0 {
+		return nil, NewError(http.StatusBadRequest, "amount must be greater than 0")
+	}
+	payload.Receiver = strings.TrimSpace(payload.Receiver)
+	if payload.Receiver == "" {
+		return nil, NewError(http.StatusBadRequest, "receiver is required")
+	}
+	acc, err := s.loadMFS(ctx, id)
+	if err != nil {
+		return nil, NewError(http.StatusNotFound, "cash point not found")
+	}
+	if strings.EqualFold(acc.AccountType, models.MFSTypeAgent) {
+		return nil, NewError(http.StatusBadRequest, "cash out is only supported for personal SIM")
+	}
+
+	return s.executeUpstreamMFSPost(ctx, actor, perms, id, "cash_out", "/api/gateway/cash_out", payload)
+}
+
+// TriggerDepositCashOut calls /api/gateway/cash_out for an incoming deposit routed through an MFS cash point.
+func (s *MFSService) TriggerDepositCashOut(ctx context.Context, mfsAccountID int64, amount float64, receiver string) (*MFSTransferResult, error) {
+	bodyBytes, _ := json.Marshal(MFSCashOutRequest{
+		Amount:   amount,
+		Receiver: strings.TrimSpace(receiver),
+	})
+	acc, agg, req, endpoint, err := s.prepareUpstreamMFSRequestByID(
+		ctx,
+		mfsAccountID,
+		http.MethodPost,
+		"/api/gateway/cash_out",
+		bytes.NewReader(bodyBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(acc.AccountType, models.MFSTypeAgent) {
+		return nil, NewError(http.StatusBadRequest, "cash out is only supported for personal SIM")
+	}
+
+	client := &http.Client{Timeout: 25 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, 0, err.Error(), string(bodyBytes), "")
+		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed struct {
+		MFSTransferResult
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, "non-JSON response", string(bodyBytes), string(raw))
+		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
+	}
+	if resp.StatusCode >= 400 || !parsed.Success {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream rejected cash_out (HTTP %d)", resp.StatusCode)
+		}
+		RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, msg, string(bodyBytes), string(raw))
+		status := http.StatusBadGateway
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			status = http.StatusUnprocessableEntity
+		}
+		return nil, NewError(status, msg)
+	}
+
+	return &parsed.MFSTransferResult, nil
+}
+
+// CheckStatus queries the upstream aggregator's /api/gateway/status endpoint for a registered MFS number.
+func (s *MFSService) CheckStatus(ctx context.Context, actor *models.User, perms []string, id int64) (*MFSStatusResult, error) {
+	agg, req, endpoint, err := s.prepareUpstreamMFSRequest(ctx, actor, perms, id, http.MethodGet, "/api/gateway/status", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed struct {
+		MFSStatusResult
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
+		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
+	}
+	if resp.StatusCode >= 400 || !parsed.Success {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream rejected status check (HTTP %d)", resp.StatusCode)
+		}
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		status := http.StatusBadGateway
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			status = http.StatusUnprocessableEntity
+		}
+		return nil, NewError(status, msg)
+	}
+
+	return &parsed.MFSStatusResult, nil
+}
+
+var (
+	mfsRoundRobinMu  sync.Mutex
+	mfsRoundRobinIdx = map[string]int{}
+)
+
+func nextRoundRobinStart(key string, total int) int {
+	if total <= 1 {
+		return 0
+	}
+	mfsRoundRobinMu.Lock()
+	defer mfsRoundRobinMu.Unlock()
+	idx := mfsRoundRobinIdx[key] % total
+	mfsRoundRobinIdx[key] = (idx + 1) % total
+	return idx
+}
+
+func (s *MFSService) checkUpstreamStatusByID(ctx context.Context, id int64) (*MFSStatusResult, error) {
+	_, agg, req, endpoint, err := s.prepareUpstreamMFSRequestByID(ctx, id, http.MethodGet, "/api/gateway/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 6 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed struct {
+		MFSStatusResult
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || resp.StatusCode >= 400 || !parsed.Success {
+		return nil, errors.New("sim offline or unavailable")
+	}
+	return &parsed.MFSStatusResult, nil
+}
+
+// SelectOnlineMFSForChannel distributes candidate MFS numbers using round-robin
+// and checks /api/gateway/status to prefer an online (active && ready) SIM.
+func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mfsType string, allowOfflineFallback bool) (*models.MFSAccount, error) {
+	candidates, err := models.FindActiveMFSListForChannel(ctx, s.DB, provider, mfsType)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		if !allowOfflineFallback {
+			return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
+		}
+		return nil, nil
+	}
+
+	rrKey := strings.ToLower(strings.TrimSpace(provider)) + ":" + strings.ToLower(strings.TrimSpace(mfsType))
+	start := nextRoundRobinStart(rrKey, len(candidates))
+
+	agg, _ := FindPrimaryActiveAggregator(ctx, s.DB)
+	if agg == nil {
+		if !allowOfflineFallback {
+			return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
+		}
+		chosen := candidates[start]
+		return &chosen, nil
+	}
+
+	var activeFallback *models.MFSAccount
+	for i := 0; i < len(candidates); i++ {
+		cand := candidates[(start+i)%len(candidates)]
+		st, err := s.checkUpstreamStatusByID(ctx, cand.ID)
+		if err != nil || st == nil {
+			continue
+		}
+		if st.Active && st.Ready {
+			chosen := cand
+			return &chosen, nil
+		}
+		if st.Active && activeFallback == nil {
+			cCopy := cand
+			activeFallback = &cCopy
+		}
+	}
+
+	if allowOfflineFallback {
+		if activeFallback != nil {
+			return activeFallback, nil
+		}
+		chosen := candidates[start]
+		return &chosen, nil
+	}
+
+	return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
+}
+
+type OnlineMFSChannel struct {
+	Method    string   `json:"method"`
+	MFSType   string   `json:"mfs_type"`
+	Numbers   []string `json:"numbers"`
+	Available int      `json:"available"`
+}
+
+// ListOnlineMFSChannels returns all MFS channels (method + mfs_type) that currently have
+// at least one online (active && ready) SIM via the primary aggregator.
+func (s *MFSService) ListOnlineMFSChannels(ctx context.Context) ([]OnlineMFSChannel, error) {
+	agg, _ := FindPrimaryActiveAggregator(ctx, s.DB)
+	if agg == nil {
+		return []OnlineMFSChannel{}, nil
+	}
+
+	var accounts []models.MFSAccount
+	if err := s.DB.WithContext(ctx).
+		Where("is_active = ? AND (status = ? OR status = '')", true, models.MFSStatusApproved).
+		Order("provider ASC, account_type ASC, id ASC").
+		Find(&accounts).Error; err != nil {
+		return nil, err
+	}
+
+	type groupKey struct {
+		method  string
+		mfsType string
+	}
+	order := make([]groupKey, 0)
+	grouped := make(map[groupKey][]string)
+
+	for _, acc := range accounts {
+		st, err := s.checkUpstreamStatusByID(ctx, acc.ID)
+		if err != nil || st == nil || !st.Active || !st.Ready {
+			continue
+		}
+		k := groupKey{
+			method:  strings.ToLower(strings.TrimSpace(acc.Provider)),
+			mfsType: strings.ToLower(strings.TrimSpace(acc.AccountType)),
+		}
+		if _, exists := grouped[k]; !exists {
+			order = append(order, k)
+		}
+		grouped[k] = append(grouped[k], acc.Number)
+	}
+
+	out := make([]OnlineMFSChannel, 0, len(order))
+	for _, k := range order {
+		nums := grouped[k]
+		out = append(out, OnlineMFSChannel{
+			Method:    k.method,
+			MFSType:   k.mfsType,
+			Numbers:   nums,
+			Available: len(nums),
+		})
+	}
+	return out, nil
+}
+
+type cachedSIMState struct {
+	Active       bool
+	Ready        bool
+	Balance      float64
+	HasBalance   bool
+	CheckedAt    time.Time
+}
+
+const simCacheTTL = 15 * time.Second
+
+var (
+	simCacheMu sync.RWMutex
+	simCache   = map[int64]cachedSIMState{}
+)
+
+func SetCachedSIMBalance(simID int64, balance float64) {
+	simCacheMu.Lock()
+	defer simCacheMu.Unlock()
+	st := simCache[simID]
+	st.Balance = balance
+	st.HasBalance = true
+	st.CheckedAt = time.Now()
+	simCache[simID] = st
+}
+
+func AdjustCachedSIMBalance(simID int64, delta float64) {
+	simCacheMu.Lock()
+	defer simCacheMu.Unlock()
+	st, ok := simCache[simID]
+	if !ok || !st.HasBalance {
+		return
+	}
+	st.Balance += delta
+	if st.Balance < 0 {
+		st.Balance = 0
+	}
+	simCache[simID] = st
+}
+
+func InvalidateSIMCache(simID int64) {
+	simCacheMu.Lock()
+	defer simCacheMu.Unlock()
+	delete(simCache, simID)
+}
+
+func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBalance bool) (cachedSIMState, bool) {
+	simCacheMu.RLock()
+	st, ok := simCache[simID]
+	simCacheMu.RUnlock()
+	if ok && time.Since(st.CheckedAt) < simCacheTTL && (!needBalance || st.HasBalance) {
+		return st, true
+	}
+
+	statusRes, err := s.checkUpstreamStatusByID(ctx, simID)
+	if err != nil || statusRes == nil {
+		return cachedSIMState{}, false
+	}
+	next := cachedSIMState{
+		Active:    statusRes.Active,
+		Ready:     statusRes.Ready,
+		CheckedAt: time.Now(),
+	}
+	if needBalance && next.Active && next.Ready {
+		if balRes, balErr := s.checkUpstreamBalanceByID(ctx, simID); balErr == nil && balRes != nil {
+			next.Balance = balRes.Balance
+			next.HasBalance = true
+		}
+	} else if ok && st.HasBalance {
+		next.Balance = st.Balance
+		next.HasBalance = true
+	}
+
+	simCacheMu.Lock()
+	simCache[simID] = next
+	simCacheMu.Unlock()
+	return next, true
+}
+
+// SelectWithdrawalSIM selects an online SIM matching the requested provider & mfsType
+// (Personal -> Send Money, Agent -> Cash In) that has sufficient balance (>= requiredAmount),
+// using the short-TTL in-memory cache with no offline fallback.
+func (s *MFSService) SelectWithdrawalSIM(ctx context.Context, provider, mfsType string, requiredAmount float64) (*models.MFSAccount, error) {
+	senderType := models.MFSTypePersonal
+	if strings.EqualFold(strings.TrimSpace(mfsType), models.MFSTypeAgent) {
+		senderType = models.MFSTypeAgent
+	}
+
+	candidates, err := models.FindActiveMFSListForChannel(ctx, s.DB, provider, senderType)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
+	}
+	agg, _ := FindPrimaryActiveAggregator(ctx, s.DB)
+	if agg == nil {
+		return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
+	}
+
+	rrKey := "wdl:" + strings.ToLower(strings.TrimSpace(provider)) + ":" + senderType
+	start := nextRoundRobinStart(rrKey, len(candidates))
+
+	anyOnline := false
+	for i := 0; i < len(candidates); i++ {
+		cand := candidates[(start+i)%len(candidates)]
+		st, ok := s.getCachedSIMState(ctx, cand.ID, true)
+		if !ok || !st.Active || !st.Ready {
+			continue
+		}
+		anyOnline = true
+		if st.HasBalance && st.Balance >= requiredAmount {
+			chosen := cand
+			return &chosen, nil
+		}
+	}
+
+	if anyOnline {
+		return nil, NewError(http.StatusUnprocessableEntity, fmt.Sprintf("no online %s SIM has sufficient balance (৳%.0f required)", provider, requiredAmount))
+	}
+	return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
+}
+
+// SendWithdrawalOnSIM dispatches /api/gateway/transfer_transaction on a specific SIM
+// and updates or invalidates the SIM's cached balance.
+func (s *MFSService) SendWithdrawalOnSIM(ctx context.Context, mfsAccountID int64, receiverNumber string, amount float64, reference string) (*MFSTransferResult, error) {
+	res, err := s.executeUpstreamMFSPostByID(
+		ctx,
+		mfsAccountID,
+		"withdrawal_payout",
+		"/api/gateway/transfer_transaction",
+		MFSTransferRequest{
+			Amount:    amount,
+			Receiver:  strings.TrimSpace(receiverNumber),
+			Reference: strings.TrimSpace(reference),
+		},
+	)
+	if err != nil {
+		InvalidateSIMCache(mfsAccountID)
+		return nil, err
+	}
+	if res != nil && res.Balance > 0 {
+		SetCachedSIMBalance(mfsAccountID, res.Balance)
+	} else {
+		AdjustCachedSIMBalance(mfsAccountID, -amount)
+	}
+	return res, nil
+}
+
+// VerifyTransferInHistory polls /api/gateway/history for trxID and verifies that both
+// the TrxID and amount match before auto-approving a withdrawal.
+func (s *MFSService) VerifyTransferInHistory(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64) bool {
+	wantTrx := strings.TrimSpace(trxID)
+	if wantTrx == "" {
+		return false
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(2 * time.Second):
+			}
+		}
+		hist, err := s.GetHistoryByID(ctx, mfsAccountID, 25, wantTrx)
+		if err != nil || hist == nil {
+			continue
+		}
+		for _, item := range hist.History {
+			if strings.EqualFold(strings.TrimSpace(item.TxnID), wantTrx) && math.Abs(item.Amount-expectedAmount) < 0.01 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// VerifyIncomingPayment checks the upstream aggregator history of the receiving SIM
+// for a customer payment with this TrxID and amount. It returns found=true only on an
+// exact TrxID match with the same amount that is not an outgoing entry. When every
+// attempt failed to reach the upstream, the last upstream error is returned so the
+// caller can send the payment to manual review instead of rejecting it.
+func (s *MFSService) VerifyIncomingPayment(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64) (bool, error) {
+	wantTrx := strings.TrimSpace(trxID)
+	if wantTrx == "" {
+		return false, nil
+	}
+	var lastErr error
+	reached := false
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(3 * time.Second):
+			}
+		}
+		hist, err := s.GetHistoryByID(ctx, mfsAccountID, 25, wantTrx)
+		if err != nil || hist == nil {
+			lastErr = err
+			continue
+		}
+		reached = true
+		for _, item := range hist.History {
+			if !strings.EqualFold(strings.TrimSpace(item.TxnID), wantTrx) {
+				continue
+			}
+			if isOutgoingDirection(item.Direction) {
+				continue
+			}
+			if math.Abs(item.Amount-expectedAmount) < 0.01 {
+				return true, nil
+			}
+		}
+	}
+	if !reached {
+		if lastErr == nil {
+			lastErr = errors.New("upstream history unavailable")
+		}
+		return false, lastErr
+	}
+	return false, nil
+}
+
+func isOutgoingDirection(d string) bool {
+	switch strings.ToLower(strings.TrimSpace(d)) {
+	case "out", "outgoing", "debit", "dr", "sent", "send":
+		return true
+	}
+	return false
+}
+
+// ExecuteWithdrawalPayout selects an online SIM matching the requested provider & mfsType
+// (Personal -> Send Money, Agent -> Cash In) and dispatches /api/gateway/transfer_transaction.
+func (s *MFSService) ExecuteWithdrawalPayout(
+	ctx context.Context,
+	provider string,
+	mfsType string,
+	receiverNumber string,
+	amount float64,
+	reference string,
+) (int64, *MFSTransferResult, error) {
+	acc, err := s.SelectWithdrawalSIM(ctx, provider, mfsType, amount)
+	if err != nil {
+		return 0, nil, err
+	}
+	res, err := s.SendWithdrawalOnSIM(ctx, acc.ID, receiverNumber, amount, reference)
+	if err != nil {
+		return 0, nil, err
+	}
+	return acc.ID, res, nil
 }
