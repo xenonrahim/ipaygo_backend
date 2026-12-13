@@ -806,8 +806,10 @@ func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mf
 	var activeFallback *models.MFSAccount
 	for i := 0; i < len(candidates); i++ {
 		cand := candidates[(start+i)%len(candidates)]
-		st, err := s.checkUpstreamStatusByID(ctx, cand.ID)
-		if err != nil || st == nil {
+		// Cached status (refreshed at most every simCacheTTL, one upstream call
+		// per SIM at a time) instead of a live upstream call per payment.
+		st, ok := s.getCachedSIMState(ctx, cand.ID, false)
+		if !ok {
 			continue
 		}
 		if st.Active && st.Ready {
@@ -861,9 +863,26 @@ func (s *MFSService) ListOnlineMFSChannels(ctx context.Context) ([]OnlineMFSChan
 	order := make([]groupKey, 0)
 	grouped := make(map[groupKey][]string)
 
-	for _, acc := range accounts {
-		st, err := s.checkUpstreamStatusByID(ctx, acc.ID)
-		if err != nil || st == nil || !st.Active || !st.Ready {
+	// SIM status comes from the shared short-lived cache, and SIMs that need a
+	// fresh upstream check are checked in parallel (bounded), not one by one on
+	// every request.
+	states := make([]cachedSIMState, len(accounts))
+	oks := make([]bool, len(accounts))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i := range accounts {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			states[i], oks[i] = s.getCachedSIMState(ctx, accounts[i].ID, false)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, acc := range accounts {
+		if st := states[i]; !oks[i] || !st.Active || !st.Ready {
 			continue
 		}
 		k := groupKey{
@@ -934,16 +953,47 @@ func InvalidateSIMCache(simID int64) {
 	delete(simCache, simID)
 }
 
+// simOfflineTTL is how long a failed/offline status check is remembered, so a
+// dead SIM is not re-queried upstream on every single request.
+const simOfflineTTL = 5 * time.Second
+
+var simLocks sync.Map // simID -> *sync.Mutex (one upstream check per SIM at a time)
+
 func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBalance bool) (cachedSIMState, bool) {
-	simCacheMu.RLock()
-	st, ok := simCache[simID]
-	simCacheMu.RUnlock()
-	if ok && time.Since(st.CheckedAt) < simCacheTTL && (!needBalance || st.HasBalance) {
-		return st, true
+	fresh := func() (cachedSIMState, bool, bool) {
+		simCacheMu.RLock()
+		st, ok := simCache[simID]
+		simCacheMu.RUnlock()
+		if !ok {
+			return st, false, false
+		}
+		ttl := simCacheTTL
+		if !st.Active || !st.Ready {
+			ttl = simOfflineTTL
+		}
+		usable := time.Since(st.CheckedAt) < ttl && (!needBalance || st.HasBalance || !st.Active || !st.Ready)
+		return st, ok, usable
+	}
+	if st, _, usable := fresh(); usable {
+		return st, st.Active || st.Ready
+	}
+
+	// Many requests may find the same SIM stale at once; only one of them asks
+	// the aggregator, the rest wait and reuse its answer.
+	lk, _ := simLocks.LoadOrStore(simID, &sync.Mutex{})
+	mu := lk.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	st, had, usable := fresh()
+	if usable {
+		return st, st.Active || st.Ready
 	}
 
 	statusRes, err := s.checkUpstreamStatusByID(ctx, simID)
 	if err != nil || statusRes == nil {
+		simCacheMu.Lock()
+		simCache[simID] = cachedSIMState{CheckedAt: time.Now()}
+		simCacheMu.Unlock()
 		return cachedSIMState{}, false
 	}
 	next := cachedSIMState{
@@ -956,7 +1006,7 @@ func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBal
 			next.Balance = balRes.Balance
 			next.HasBalance = true
 		}
-	} else if ok && st.HasBalance {
+	} else if had && st.HasBalance {
 		next.Balance = st.Balance
 		next.HasBalance = true
 	}

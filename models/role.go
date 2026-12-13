@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -49,7 +52,53 @@ type RoleWithPermissions struct {
 }
 
 // GetRolePermissions returns the permission names granted to a role.
+// Role permissions are read on every authenticated request, so they are kept
+// in memory for a few seconds. Any write to role_permissions (through GORM)
+// clears the cache at once — see RegisterCacheHooks.
+const permCacheTTL = 5 * time.Second
+
+type permEntry struct {
+	at    time.Time
+	perms []string
+}
+
+var permCache sync.Map // role name -> permEntry
+
+// InvalidatePermissionCache drops all cached role permissions.
+func InvalidatePermissionCache() {
+	permCache.Range(func(k, _ any) bool { permCache.Delete(k); return true })
+}
+
+// RegisterCacheHooks clears in-memory caches whenever their tables change.
+func RegisterCacheHooks(db *gorm.DB) error {
+	hook := func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "role_permissions" {
+			InvalidatePermissionCache()
+		}
+	}
+	if err := db.Callback().Create().After("gorm:create").Register("ng:perm_cache_create", hook); err != nil {
+		return err
+	}
+	if err := db.Callback().Update().After("gorm:update").Register("ng:perm_cache_update", hook); err != nil {
+		return err
+	}
+	if err := db.Callback().Delete().After("gorm:delete").Register("ng:perm_cache_delete", hook); err != nil {
+		return err
+	}
+	return db.Callback().Raw().After("gorm:raw").Register("ng:perm_cache_raw", func(tx *gorm.DB) {
+		if strings.Contains(strings.ToLower(tx.Statement.SQL.String()), "role_permissions") {
+			InvalidatePermissionCache()
+		}
+	})
+}
+
 func GetRolePermissions(ctx context.Context, db *gorm.DB, roleName string) ([]string, error) {
+	if v, ok := permCache.Load(roleName); ok {
+		e := v.(permEntry)
+		if time.Since(e.at) < permCacheTTL {
+			return slices.Clone(e.perms), nil
+		}
+	}
 	perms := []string{}
 	if err := db.WithContext(ctx).Model(&RolePermission{}).
 		Where("role_name = ?", roleName).
@@ -57,7 +106,8 @@ func GetRolePermissions(ctx context.Context, db *gorm.DB, roleName string) ([]st
 		Pluck("permission_name", &perms).Error; err != nil {
 		return nil, err
 	}
-	return perms, nil
+	permCache.Store(roleName, permEntry{at: time.Now(), perms: perms})
+	return slices.Clone(perms), nil
 }
 
 // ListAllPermissions returns every permission in the catalogue.

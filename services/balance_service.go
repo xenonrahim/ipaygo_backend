@@ -505,15 +505,15 @@ func (s *BalanceService) ListTransactions(ctx context.Context, actor *models.Use
 }
 
 func (s *BalanceService) page(ctx context.Context, filter models.TxnFilter) (*TransactionPage, error) {
-	rows, total, err := models.ListTransactions(ctx, s.DB, filter)
+	rows, err := models.ListTransactions(ctx, s.DB, filter)
 	if err != nil {
 		return nil, WrapError(http.StatusInternalServerError, "failed to load transactions", err)
 	}
-	totals, err := models.SumTransactions(ctx, s.DB, filter)
+	totals, err := models.CachedTxnTotals(ctx, s.DB, filter)
 	if err != nil {
 		return nil, WrapError(http.StatusInternalServerError, "failed to total transactions", err)
 	}
-	return &TransactionPage{Transactions: rows, Total: total, Totals: totals}, nil
+	return &TransactionPage{Transactions: rows, Total: totals.Count, Totals: totals}, nil
 }
 
 // visibleAccountIDs is the actor's own account plus, for a partner, its agents.

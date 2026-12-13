@@ -100,13 +100,24 @@ func enrichUsers(ctx context.Context, db *gorm.DB, users []User) error {
 		PartnerID int64
 		C         int
 	}
+	// Only partners in this list can have agents, so count just for them. The
+	// old query grouped the entire users table on every call — and FindUserByID
+	// runs on every authenticated request.
+	partnerIDs := make([]int64, 0)
+	for _, u := range users {
+		if u.Role == RolePartner {
+			partnerIDs = append(partnerIDs, u.ID)
+		}
+	}
 	var counts []countRow
-	if err := db.WithContext(ctx).Model(&User{}).
-		Select("partner_id, COUNT(*) AS c").
-		Where("partner_id IS NOT NULL").
-		Group("partner_id").
-		Scan(&counts).Error; err != nil {
-		return err
+	if len(partnerIDs) > 0 {
+		if err := db.WithContext(ctx).Model(&User{}).
+			Select("partner_id, COUNT(*) AS c").
+			Where("partner_id IN ?", partnerIDs).
+			Group("partner_id").
+			Scan(&counts).Error; err != nil {
+			return err
+		}
 	}
 	countByPartner := make(map[int64]int, len(counts))
 	for _, c := range counts {

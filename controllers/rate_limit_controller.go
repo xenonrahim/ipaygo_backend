@@ -19,7 +19,7 @@ type RateLimitController struct {
 	DB *gorm.DB
 }
 
-const defaultRateLimitsJSON = `{"enabled":true,"globalRpm":"120","windowSec":"60","burstLimit":"20","authLimit":"10","paymentLimit":"60","readLimit":"180","action":"http_429","cooldownSec":"300","sendHeaders":true}`
+const defaultRateLimitsJSON = `{"enabled":true,"globalRpm":"120","windowSec":"60","burstLimit":"20","authLimit":"10","paymentLimit":"60","readLimit":"180","h2hLimit":"1200","action":"http_429","cooldownSec":"300","sendHeaders":true}`
 
 func (rc *RateLimitController) GetRateLimits(c *gin.Context) {
 	raw, err := models.GetPlatformSetting(c.Request.Context(), rc.DB, "rate_limits", defaultRateLimitsJSON)
@@ -125,6 +125,7 @@ func (rc *RateLimitController) BlockIP(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to block IP"})
 		return
 	}
+	middleware.InvalidateBlockedIPCache()
 	c.JSON(http.StatusOK, gin.H{"blocked_ip": row})
 }
 
@@ -141,6 +142,8 @@ func (rc *RateLimitController) UnblockAllIPs(c *gin.Context) {
 			return
 		}
 	}
+	middleware.InvalidateBlockedIPCache()
+	middleware.ResetRateLimitCounters()
 	c.JSON(http.StatusOK, gin.H{"cleared": true})
 }
 
@@ -154,6 +157,8 @@ func (rc *RateLimitController) UnblockIP(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to unblock IP"})
 		return
 	}
+	middleware.InvalidateBlockedIPCache()
+	middleware.ResetRateLimitCounters()
 	c.JSON(http.StatusOK, gin.H{"unblocked": true})
 }
 

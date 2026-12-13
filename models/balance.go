@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -1248,29 +1250,87 @@ func (f TxnFilter) apply(q *gorm.DB) *gorm.DB {
 }
 
 // ListTransactions returns a page of ledger rows plus the total that matched.
-func ListTransactions(ctx context.Context, db *gorm.DB, f TxnFilter) ([]TransactionView, int64, error) {
+// ListTransactions returns one page of ledger rows. It no longer counts the
+// whole filtered set: the count comes with the totals (see CachedTxnTotals),
+// so a page costs one aggregate scan instead of two.
+func ListTransactions(ctx context.Context, db *gorm.DB, f TxnFilter) ([]TransactionView, error) {
 	if f.Limit <= 0 || f.Limit > 1000 {
 		f.Limit = 200
 	}
 	if f.Offset < 0 {
 		f.Offset = 0
 	}
-
-	var total int64
-	countQ := f.apply(db.WithContext(ctx).
-		Table("balance_transactions AS t").
-		Joins("JOIN users u ON u.id = t.user_id"))
-	if err := countQ.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-
 	out := []TransactionView{}
 	if err := f.apply(viewQuery(ctx, db)).
 		Order("t.id DESC").Limit(f.Limit).Offset(f.Offset).
 		Scan(&out).Error; err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return out, total, nil
+	return out, nil
+}
+
+// cacheKey identifies a filter's matching set (paging excluded).
+func (f TxnFilter) cacheKey() string {
+	p := func(v *int64) string {
+		if v == nil {
+			return "-"
+		}
+		return strconv.FormatInt(*v, 10)
+	}
+	t := func(v *time.Time) string {
+		if v == nil {
+			return "-"
+		}
+		return strconv.FormatInt(v.UnixNano(), 10)
+	}
+	return fmt.Sprintf("u=%s|o=%v|s=%v|k=%v|c=%s|q=%s|f=%s|t=%s|d=%s",
+		p(f.UserID), f.OwnerIDs, f.Statuses, f.Kinds, p(f.CreatedBy), f.Search, t(f.From), t(f.To), p(f.DraftsOf))
+}
+
+// TxnTotalsTTL is how long ledger totals (and the row count) may be reused.
+// Totals are a full scan of the matching rows; on a busy dashboard many
+// requests hit the same filter every second, so they share one scan.
+const TxnTotalsTTL = 3 * time.Second
+
+type totalsEntry struct {
+	mu  sync.Mutex
+	at  time.Time
+	val *TxnTotals
+}
+
+var (
+	totalsMu    sync.Mutex
+	totalsCache = map[string]*totalsEntry{}
+)
+
+// CachedTxnTotals returns SumTransactions for the filter, computing it at most
+// once per TxnTotalsTTL per filter even under many concurrent requests.
+func CachedTxnTotals(ctx context.Context, db *gorm.DB, f TxnFilter) (*TxnTotals, error) {
+	key := f.cacheKey()
+	totalsMu.Lock()
+	e, ok := totalsCache[key]
+	if !ok {
+		if len(totalsCache) > 2000 {
+			totalsCache = map[string]*totalsEntry{}
+		}
+		e = &totalsEntry{}
+		totalsCache[key] = e
+	}
+	totalsMu.Unlock()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.val != nil && time.Since(e.at) < TxnTotalsTTL {
+		v := *e.val
+		return &v, nil
+	}
+	v, err := SumTransactions(ctx, db, f)
+	if err != nil {
+		return nil, err
+	}
+	e.val, e.at = v, time.Now()
+	out := *v
+	return &out, nil
 }
 
 // TxnTotals summarises a filtered slice of the ledger.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,9 +33,18 @@ func ConnectDB(cfg *Config) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get sql.DB: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(20)
-	sqlDB.SetMaxIdleConns(5)
+	// Pool sizing. The old 20 open / 5 idle meant that under load most
+	// connections were closed after each query and reopened for the next one
+	// (an expensive Postgres handshake each time). Keep idle == open.
+	maxOpen := envInt("DB_MAX_OPEN_CONNS", 50)
+	sqlDB.SetMaxOpenConns(maxOpen)
+	sqlDB.SetMaxIdleConns(envInt("DB_MAX_IDLE_CONNS", maxOpen))
 	sqlDB.SetConnMaxLifetime(time.Hour)
+	sqlDB.SetConnMaxIdleTime(10 * time.Minute)
+
+	if err := models.RegisterCacheHooks(db); err != nil {
+		return nil, fmt.Errorf("register cache hooks: %w", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -44,6 +54,13 @@ func ConnectDB(cfg *Config) (*gorm.DB, error) {
 
 	log.Printf("Connected to PostgreSQL (%s:%s/%s) via GORM", cfg.DBHost, cfg.DBPort, cfg.DBName)
 	return db, nil
+}
+
+func envInt(key string, fallback int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && n > 0 {
+		return n
+	}
+	return fallback
 }
 
 // supersededIndexes are indexes earlier versions created by hand on
@@ -233,6 +250,14 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_payment_sessions_trx_upper
 		ON payment_sessions (UPPER(trx_id))`).Error; err != nil {
 		log.Printf("warning: could not create TrxID lookup index: %v", err)
+	}
+	// Ledger listings fetch each row's latest TrxID with
+	// "WHERE transaction_id = ? ORDER BY id DESC LIMIT 1". With many sessions
+	// sharing transaction_id = 0 (demo checkouts) Postgres could pick a full
+	// backward scan per row (seconds per page); this index always serves it.
+	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_payment_sessions_txn_latest
+		ON payment_sessions (transaction_id, id DESC)`).Error; err != nil {
+		log.Printf("warning: could not create payment session txn index: %v", err)
 	}
 
 	// --- Default role charges & commissions ---

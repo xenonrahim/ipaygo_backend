@@ -1,6 +1,9 @@
 package middleware
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -31,9 +34,28 @@ type rateLimitCfg struct {
 	AuthLimit    string `json:"authLimit"`
 	PaymentLimit string `json:"paymentLimit"`
 	ReadLimit    string `json:"readLimit"`
-	Action       string `json:"action"`
-	CooldownSec  string `json:"cooldownSec"`
-	SendHeaders  bool   `json:"sendHeaders"`
+	// H2HLimit is per merchant API key (not per IP): one merchant server sends
+	// all its customers' payments from a single IP.
+	H2HLimit    string `json:"h2hLimit"`
+	Action      string `json:"action"` // http_429 | soft_delay | temp_ban
+	CooldownSec string `json:"cooldownSec"`
+	SendHeaders bool   `json:"sendHeaders"`
+}
+
+func defaultRateLimitCfg() rateLimitCfg {
+	return rateLimitCfg{
+		Enabled:      true,
+		GlobalRpm:    "120",
+		WindowSec:    "60",
+		BurstLimit:   "20",
+		AuthLimit:    "10",
+		PaymentLimit: "60",
+		ReadLimit:    "180",
+		H2HLimit:     "1200",
+		Action:       "http_429",
+		CooldownSec:  "300",
+		SendHeaders:  true,
+	}
 }
 
 type rlBucket struct {
@@ -46,11 +68,32 @@ type rateLimiterState struct {
 	buckets map[string]*rlBucket
 	cfgAt   time.Time
 	cfg     rateLimitCfg
+	cfgOK   bool // a config was loaded from the DB at least once
+
+	// Blocked IPs are cached in memory instead of queried on every request.
+	blockedMu   sync.RWMutex
+	blocked     map[string]*time.Time // ip -> expiry (nil = permanent)
+	blockedAt   time.Time
+	blockedOK   bool
+	blockedLoad sync.Mutex
+
+	hitsMu sync.Mutex
+	hits   map[string]int // blocked-IP hit counts waiting to be written
+
+	startOnce sync.Once
 }
 
 var globalRL = &rateLimiterState{
 	buckets: make(map[string]*rlBucket),
+	blocked: make(map[string]*time.Time),
+	hits:    make(map[string]int),
 }
+
+const (
+	rlConfigTTL  = 5 * time.Second
+	blockedTTL   = 5 * time.Second
+	dbLoadBudget = 2 * time.Second
+)
 
 func parsePositiveInt(s string, fallback int) int {
 	n, err := strconv.Atoi(strings.TrimSpace(s))
@@ -60,35 +103,47 @@ func parsePositiveInt(s string, fallback int) int {
 	return n
 }
 
-func (s *rateLimiterState) getConfig(c *gin.Context, db *gorm.DB) rateLimitCfg {
+// getConfig returns the cached rate-limit settings, reloading them every few
+// seconds. A failed reload keeps the last good settings: under DB pressure the
+// old code fell back to the strict defaults and started blocking real traffic.
+func (s *rateLimiterState) getConfig(db *gorm.DB) rateLimitCfg {
 	s.mu.Lock()
-	if time.Since(s.cfgAt) < 5*time.Second && s.cfgAt != (time.Time{}) {
+	if !s.cfgAt.IsZero() && time.Since(s.cfgAt) < rlConfigTTL {
 		cfg := s.cfg
 		s.mu.Unlock()
 		return cfg
 	}
+	// Claim the refresh so concurrent requests keep using the current value.
+	s.cfgAt = time.Now()
+	prev, prevOK := s.cfg, s.cfgOK
 	s.mu.Unlock()
 
-	cfg := rateLimitCfg{
-		Enabled:      true,
-		GlobalRpm:    "120",
-		WindowSec:    "60",
-		BurstLimit:   "20",
-		AuthLimit:    "10",
-		PaymentLimit: "60",
-		ReadLimit:    "180",
-		Action:       "http_429",
-		CooldownSec:  "300",
-		SendHeaders:  true,
-	}
-	raw, err := models.GetPlatformSetting(c.Request.Context(), db, "rate_limits", "")
-	if err == nil && raw != "" {
+	ctx, cancel := context.WithTimeout(context.Background(), dbLoadBudget)
+	defer cancel()
+	raw, err := models.GetPlatformSetting(ctx, db, "rate_limits", "")
+
+	cfg := defaultRateLimitCfg()
+	ok := true
+	switch {
+	case err != nil:
+		ok = false
+		if prevOK {
+			cfg = prev
+		}
+	case raw != "":
 		_ = json.Unmarshal([]byte(raw), &cfg)
 	}
 
 	s.mu.Lock()
-	s.cfg = cfg
-	s.cfgAt = time.Now()
+	if ok || !prevOK {
+		s.cfg = cfg
+		s.cfgOK = s.cfgOK || ok
+	}
+	if !ok {
+		// Retry soon rather than waiting a full TTL.
+		s.cfgAt = time.Now().Add(-rlConfigTTL + time.Second)
+	}
+	cfg = s.cfg
 	s.mu.Unlock()
 	return cfg
 }
@@ -98,10 +153,156 @@ func InvalidateRateLimitCache() {
 	globalRL.mu.Lock()
 	globalRL.cfgAt = time.Time{}
 	globalRL.mu.Unlock()
+	InvalidateBlockedIPCache()
 }
 
-// RateLimitAndIPBlock enforces blocked IPs and per-IP rate limits, auto-blocking IPs on violation.
+// InvalidateBlockedIPCache makes the next request reload the blocked IP list
+// (call after blocking or unblocking from the admin panel).
+func InvalidateBlockedIPCache() {
+	globalRL.blockedMu.Lock()
+	globalRL.blockedAt = time.Time{}
+	globalRL.blockedMu.Unlock()
+}
+
+// ResetRateLimitCounters clears the per-IP / per-key counters, so an IP an
+// admin just unblocked is not still throttled until its window ends.
+func ResetRateLimitCounters() {
+	globalRL.mu.Lock()
+	globalRL.buckets = make(map[string]*rlBucket)
+	globalRL.mu.Unlock()
+}
+
+// isBlocked answers from the in-memory list, refreshing it from the DB at most
+// every few seconds (one request refreshes; the rest use the current list).
+func (s *rateLimiterState) isBlocked(db *gorm.DB, ip string, now time.Time) bool {
+	s.blockedMu.RLock()
+	stale := time.Since(s.blockedAt) >= blockedTTL
+	s.blockedMu.RUnlock()
+	if stale && s.blockedLoad.TryLock() {
+		s.refreshBlocked(db)
+		s.blockedLoad.Unlock()
+	}
+
+	s.blockedMu.RLock()
+	exp, found := s.blocked[ip]
+	s.blockedMu.RUnlock()
+	if !found {
+		return false
+	}
+	if exp != nil && !exp.After(now) {
+		return false // expired; the background sweep deletes the row
+	}
+	s.hitsMu.Lock()
+	s.hits[ip]++
+	s.hitsMu.Unlock()
+	return true
+}
+
+func (s *rateLimiterState) refreshBlocked(db *gorm.DB) {
+	ctx, cancel := context.WithTimeout(context.Background(), dbLoadBudget)
+	defer cancel()
+	var rows []models.BlockedIP
+	err := db.WithContext(ctx).Select("ip, expires_at").
+		Where("expires_at IS NULL OR expires_at > ?", time.Now()).
+		Find(&rows).Error
+	s.blockedMu.Lock()
+	defer s.blockedMu.Unlock()
+	if err != nil {
+		// Keep the current list and retry in about a second.
+		s.blockedAt = time.Now().Add(-blockedTTL + time.Second)
+		return
+	}
+	m := make(map[string]*time.Time, len(rows))
+	for _, r := range rows {
+		m[r.IP] = r.ExpiresAt
+	}
+	s.blocked = m
+	s.blockedAt = time.Now()
+	s.blockedOK = true
+}
+
+func (s *rateLimiterState) markBlocked(ip string, exp *time.Time) {
+	s.blockedMu.Lock()
+	s.blocked[ip] = exp
+	s.blockedMu.Unlock()
+}
+
+// startBackground runs housekeeping once per process: flushes blocked-IP hit
+// counters in batches, deletes expired blocks and drops stale rate buckets so
+// the bucket map cannot grow forever.
+func (s *rateLimiterState) startBackground(db *gorm.DB) {
+	s.startOnce.Do(func() {
+		go func() {
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			for range t.C {
+				s.flushHits(db)
+				now := time.Now()
+				s.mu.Lock()
+				for k, b := range s.buckets {
+					if now.After(b.resetAt) {
+						delete(s.buckets, k)
+					}
+				}
+				s.mu.Unlock()
+				ctx, cancel := context.WithTimeout(context.Background(), dbLoadBudget)
+				_ = db.WithContext(ctx).Where("expires_at IS NOT NULL AND expires_at <= ?", now).Delete(&models.BlockedIP{}).Error
+				cancel()
+			}
+		}()
+	})
+}
+
+func (s *rateLimiterState) flushHits(db *gorm.DB) {
+	s.hitsMu.Lock()
+	pending := s.hits
+	s.hits = make(map[string]int)
+	s.hitsMu.Unlock()
+	for ip, n := range pending {
+		ctx, cancel := context.WithTimeout(context.Background(), dbLoadBudget)
+		_ = db.WithContext(ctx).Model(&models.BlockedIP{}).Where("ip = ?", ip).
+			UpdateColumn("hits", gorm.Expr("hits + ?", n)).Error
+		cancel()
+	}
+}
+
+// take counts one request in a bucket and reports whether it is within limit.
+func (s *rateLimiterState) take(key string, limit int, window time.Duration, now time.Time) (ok bool, remaining int, resetAt time.Time) {
+	s.mu.Lock()
+	b, found := s.buckets[key]
+	if !found || now.After(b.resetAt) {
+		b = &rlBucket{resetAt: now.Add(window)}
+		s.buckets[key] = b
+	}
+	b.count++
+	count, resetAt := b.count, b.resetAt
+	s.mu.Unlock()
+	remaining = limit - count
+	if remaining < 0 {
+		remaining = 0
+	}
+	return count <= limit, remaining, resetAt
+}
+
+// merchantAPIKey returns the API key an H2H call presents, if any.
+func merchantAPIKey(c *gin.Context) string {
+	if k := strings.TrimSpace(c.GetHeader("X-API-Key")); k != "" {
+		return k
+	}
+	if h := strings.TrimSpace(c.GetHeader("Authorization")); strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	return ""
+}
+
+func keyFingerprint(k string) string {
+	sum := sha256.Sum256([]byte(k))
+	return hex.EncodeToString(sum[:8])
+}
+
+// RateLimitAndIPBlock enforces blocked IPs and per-IP / per-API-key rate limits.
 func RateLimitAndIPBlock(db *gorm.DB) gin.HandlerFunc {
+	globalRL.startBackground(db)
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
 		if strings.HasPrefix(path, "/api/system/") || strings.HasPrefix(path, "/api/ws/") {
@@ -116,120 +317,144 @@ func RateLimitAndIPBlock(db *gorm.DB) gin.HandlerFunc {
 		}
 
 		now := time.Now()
-		var blocked models.BlockedIP
-		if err := db.WithContext(c.Request.Context()).Where("ip = ?", ip).First(&blocked).Error; err == nil {
-			if blocked.ExpiresAt == nil || blocked.ExpiresAt.After(now) {
-				_ = db.WithContext(c.Request.Context()).Model(&blocked).UpdateColumn("hits", gorm.Expr("hits + 1")).Error
-				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-					"error": "Your IP is blocked due to rate limit violations.",
-					"ip":    ip,
-				})
-				return
-			}
-			// Expired block — clean up so the IP can proceed.
-			_ = db.WithContext(c.Request.Context()).Delete(&blocked).Error
-		}
-
-		cfg := globalRL.getConfig(c, db)
-		if !cfg.Enabled {
-			c.Next()
-			return
-		}
-
-		windowSec := parsePositiveInt(cfg.WindowSec, 60)
-		bucketName := "global"
-		limit := parsePositiveInt(cfg.GlobalRpm, 120) + parsePositiveInt(cfg.BurstLimit, 20)
-
-		switch path {
-		case "/api/auth/login", "/api/auth/register", "/api/auth/forgot-password", "/api/auth/reset-password":
-			bucketName = "auth"
-			limit = parsePositiveInt(cfg.AuthLimit, 10)
-		case "/api/payments/initiate", "/api/payments/demo":
-			bucketName = "payment"
-			limit = parsePositiveInt(cfg.PaymentLimit, 60)
-		}
-
-		key := ip + ":" + bucketName
-		globalRL.mu.Lock()
-		b, ok := globalRL.buckets[key]
-		if !ok || now.After(b.resetAt) {
-			b = &rlBucket{
-				count:   0,
-				resetAt: now.Add(time.Duration(windowSec) * time.Second),
-			}
-			globalRL.buckets[key] = b
-		}
-		b.count++
-		count := b.count
-		resetAt := b.resetAt
-		globalRL.mu.Unlock()
-
-		remaining := limit - count
-		if remaining < 0 {
-			remaining = 0
-		}
-		if cfg.SendHeaders {
-			c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
-			c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
-			c.Header("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
-		}
-
-		if count > limit {
-			cooldownSec := parsePositiveInt(cfg.CooldownSec, 300)
-			var expiresAt *time.Time
-			if cooldownSec > 0 {
-				t := now.Add(time.Duration(cooldownSec) * time.Second)
-				expiresAt = &t
-			}
-			var userID *int64
-			var userName, userEmail, userRole string
-			var sess models.PaymentSession
-			if err := db.WithContext(c.Request.Context()).Where("client_ip = ?", ip).Order("created_at DESC").First(&sess).Error; err == nil && sess.MerchantID > 0 {
-				uid := sess.MerchantID
-				userID = &uid
-				userName = sess.MerchantName
-				var u models.User
-				if err := db.WithContext(c.Request.Context()).Select("email, role").First(&u, uid).Error; err == nil {
-					userEmail = u.Email
-					userRole = u.Role
-				}
-			}
-			row := models.BlockedIP{
-				IP:        ip,
-				UserID:    userID,
-				UserName:  userName,
-				UserEmail: userEmail,
-				UserRole:  userRole,
-				Reason:    "Rate limit exceeded (" + bucketName + ")",
-				Endpoint:  path,
-				Hits:      1,
-				BlockedAt: now,
-				ExpiresAt: expiresAt,
-			}
-			_ = db.WithContext(c.Request.Context()).
-				Clauses(clause.OnConflict{
-					Columns: []clause.Column{{Name: "ip"}},
-					DoUpdates: clause.Assignments(map[string]any{
-						"user_id":    gorm.Expr("COALESCE(EXCLUDED.user_id, blocked_ips.user_id)"),
-						"user_name":  gorm.Expr("CASE WHEN EXCLUDED.user_name <> '' THEN EXCLUDED.user_name ELSE blocked_ips.user_name END"),
-						"user_email": gorm.Expr("CASE WHEN EXCLUDED.user_email <> '' THEN EXCLUDED.user_email ELSE blocked_ips.user_email END"),
-						"user_role":  gorm.Expr("CASE WHEN EXCLUDED.user_role <> '' THEN EXCLUDED.user_role ELSE blocked_ips.user_role END"),
-						"reason":     row.Reason,
-						"endpoint":   row.Endpoint,
-						"blocked_at": row.BlockedAt,
-						"expires_at": row.ExpiresAt,
-						"hits":       gorm.Expr("blocked_ips.hits + 1"),
-					}),
-				}).
-				Create(&row).Error
-
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"error": "Rate limit exceeded — your IP has been blocked.",
+		if globalRL.isBlocked(db, ip, now) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error": "Your IP is blocked due to rate limit violations.",
 				"ip":    ip,
 			})
 			return
 		}
 
-		c.Next()
+		cfg := globalRL.getConfig(db)
+		if !cfg.Enabled {
+			c.Next()
+			return
+		}
+
+		window := time.Duration(parsePositiveInt(cfg.WindowSec, 60)) * time.Second
+		bucketName := "global"
+		limit := parsePositiveInt(cfg.GlobalRpm, 120) + parsePositiveInt(cfg.BurstLimit, 20)
+		key := ip
+		// Merchant server-to-server traffic is never IP-banned: a ban would take
+		// down every customer of that merchant at once.
+		neverBan := false
+
+		switch {
+		case strings.HasPrefix(path, "/api/h2h/"):
+			h2hLimit := parsePositiveInt(cfg.H2HLimit, 1200)
+			neverBan = true
+			if apiKey := merchantAPIKey(c); apiKey != "" {
+				// Per merchant key ...
+				if ok, rem, reset := globalRL.take("h2h:key:"+keyFingerprint(apiKey), h2hLimit, window, now); !ok {
+					rejectRateLimited(c, cfg, h2hLimit, rem, reset, "merchant API key")
+					return
+				}
+			}
+			// ... plus a much higher per-IP ceiling so random keys cannot be
+			// used to dodge the limit.
+			bucketName, limit = "h2h-ip", h2hLimit*5
+		case strings.HasPrefix(path, "/api/gateway/webhook"):
+			// Aggregator callbacks come from one IP in bursts; signatures are
+			// checked in the handler.
+			bucketName, limit, neverBan = "webhook", parsePositiveInt(cfg.H2HLimit, 1200), true
+		case path == "/api/auth/login" || path == "/api/auth/register" ||
+			path == "/api/auth/forgot-password" || path == "/api/auth/reset-password":
+			bucketName, limit = "auth", parsePositiveInt(cfg.AuthLimit, 10)
+		case path == "/api/payments/initiate" || path == "/api/payments/demo":
+			bucketName, limit = "payment", parsePositiveInt(cfg.PaymentLimit, 60)
+		case c.Request.Method == http.MethodGet && (path == "/api/transactions" ||
+			(strings.HasPrefix(path, "/api/users/") && strings.HasSuffix(path, "/transactions"))):
+			bucketName, limit = "read", parsePositiveInt(cfg.ReadLimit, 180)
+		}
+
+		ok, remaining, resetAt := globalRL.take(key+":"+bucketName, limit, window, now)
+		if cfg.SendHeaders {
+			c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
+			c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
+			c.Header("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+		}
+		if ok {
+			c.Next()
+			return
+		}
+
+		if cfg.Action == "temp_ban" && !neverBan {
+			banIP(c, db, cfg, ip, bucketName, path, now)
+			return
+		}
+		rejectRateLimited(c, cfg, limit, remaining, resetAt, bucketName)
 	}
+}
+
+func rejectRateLimited(c *gin.Context, cfg rateLimitCfg, limit, remaining int, resetAt time.Time, what string) {
+	retry := int(time.Until(resetAt).Seconds()) + 1
+	if retry < 1 {
+		retry = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(retry))
+	if cfg.SendHeaders {
+		c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
+		c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
+		c.Header("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	}
+	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+		"error":       "Rate limit exceeded (" + what + ") — please retry later.",
+		"retry_after": retry,
+	})
+}
+
+// banIP is the "temp_ban" action: the IP is blocked for the cooldown period.
+func banIP(c *gin.Context, db *gorm.DB, cfg rateLimitCfg, ip, bucketName, path string, now time.Time) {
+	cooldownSec := parsePositiveInt(cfg.CooldownSec, 300)
+	t := now.Add(time.Duration(cooldownSec) * time.Second)
+	expiresAt := &t
+	globalRL.markBlocked(ip, expiresAt)
+
+	ctx := c.Request.Context()
+	var userID *int64
+	var userName, userEmail, userRole string
+	var sess models.PaymentSession
+	if err := db.WithContext(ctx).Where("client_ip = ?", ip).Order("created_at DESC").First(&sess).Error; err == nil && sess.MerchantID > 0 {
+		uid := sess.MerchantID
+		userID = &uid
+		userName = sess.MerchantName
+		var u models.User
+		if err := db.WithContext(ctx).Select("email, role").First(&u, uid).Error; err == nil {
+			userEmail = u.Email
+			userRole = u.Role
+		}
+	}
+	row := models.BlockedIP{
+		IP:        ip,
+		UserID:    userID,
+		UserName:  userName,
+		UserEmail: userEmail,
+		UserRole:  userRole,
+		Reason:    "Rate limit exceeded (" + bucketName + ")",
+		Endpoint:  path,
+		Hits:      1,
+		BlockedAt: now,
+		ExpiresAt: expiresAt,
+	}
+	_ = db.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "ip"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"user_id":    gorm.Expr("COALESCE(EXCLUDED.user_id, blocked_ips.user_id)"),
+				"user_name":  gorm.Expr("CASE WHEN EXCLUDED.user_name <> '' THEN EXCLUDED.user_name ELSE blocked_ips.user_name END"),
+				"user_email": gorm.Expr("CASE WHEN EXCLUDED.user_email <> '' THEN EXCLUDED.user_email ELSE blocked_ips.user_email END"),
+				"user_role":  gorm.Expr("CASE WHEN EXCLUDED.user_role <> '' THEN EXCLUDED.user_role ELSE blocked_ips.user_role END"),
+				"reason":     row.Reason,
+				"endpoint":   row.Endpoint,
+				"blocked_at": row.BlockedAt,
+				"expires_at": row.ExpiresAt,
+				"hits":       gorm.Expr("blocked_ips.hits + 1"),
+			}),
+		}).
+		Create(&row).Error
+
+	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+		"error": "Rate limit exceeded — your IP has been blocked.",
+		"ip":    ip,
+	})
 }
