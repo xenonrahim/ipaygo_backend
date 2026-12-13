@@ -227,6 +227,13 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 		WHERE trx_id <> '' AND status IN ('verifying', 'completed')`).Error; err != nil {
 		log.Printf("warning: could not create unique TrxID index (duplicate TrxIDs in existing data?): %v", err)
 	}
+	// Plain lookup index for the duplicate-TrxID check on submit. The partial
+	// unique index above cannot be used by that query (Postgres cannot prove its
+	// status predicate), which made every submit scan the whole table.
+	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_payment_sessions_trx_upper
+		ON payment_sessions (UPPER(trx_id))`).Error; err != nil {
+		log.Printf("warning: could not create TrxID lookup index: %v", err)
+	}
 
 	// --- Default role charges & commissions ---
 	defaultCharges := []models.RoleCharge{
