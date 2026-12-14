@@ -35,7 +35,7 @@ type registerRequest struct {
 	Role        string `json:"role" binding:"required"`
 	PartnerID   *int64 `json:"partner_id"`
 	KYCPhone    string `json:"kyc_phone" binding:"required"`
-	KYCNID      string `json:"kyc_nid" binding:"required"`
+	KYCNID      string `json:"kyc_nid"`
 	KYCBusiness string `json:"kyc_business"`
 	KYCPhoto    string `json:"kyc_photo"`
 	KYCDocument string `json:"kyc_document"`
@@ -43,7 +43,7 @@ type registerRequest struct {
 
 type kycSubmitRequest struct {
 	KYCPhone    string `json:"kyc_phone" binding:"required"`
-	KYCNID      string `json:"kyc_nid" binding:"required"`
+	KYCNID      string `json:"kyc_nid"`
 	KYCBusiness string `json:"kyc_business"`
 	KYCPhoto    string `json:"kyc_photo"`
 	KYCDocument string `json:"kyc_document"`
@@ -52,7 +52,7 @@ type kycSubmitRequest struct {
 func (ac *AuthController) Register(c *gin.Context) {
 	var req registerRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "name, valid email, password (6+ chars), role, phone, and NID/ID are required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "name, valid email, password (6+ chars), role, and phone are required"})
 		return
 	}
 
@@ -126,7 +126,7 @@ func (ac *AuthController) PublicPartners(c *gin.Context) {
 func (ac *AuthController) SubmitKYC(c *gin.Context) {
 	var req kycSubmitRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "phone and NID/ID are required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "phone is required"})
 		return
 	}
 	user, err := ac.Service.SubmitKYC(c.Request.Context(), middleware.CurrentUser(c), req.KYCPhone, req.KYCNID, req.KYCBusiness, req.KYCPhoto, req.KYCDocument)

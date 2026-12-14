@@ -46,8 +46,8 @@ func (s *AuthService) Register(ctx context.Context, input RegisterInput) (*AuthS
 	if role != models.RoleMerchant && role != models.RolePartner && role != models.RoleAgent {
 		return nil, NewError(http.StatusBadRequest, "role must be merchant, partner, or agent")
 	}
-	if strings.TrimSpace(input.KYCPhone) == "" || strings.TrimSpace(input.KYCNID) == "" {
-		return nil, NewError(http.StatusBadRequest, "phone number and NID/ID number are required for KYC")
+	if strings.TrimSpace(input.KYCPhone) == "" {
+		return nil, NewError(http.StatusBadRequest, "phone number is required for KYC")
 	}
 
 	var partnerID *int64
@@ -93,8 +93,8 @@ func (s *AuthService) SubmitKYC(ctx context.Context, actor *models.User, phone, 
 	if actor == nil {
 		return nil, NewError(http.StatusUnauthorized, "unauthorized")
 	}
-	if strings.TrimSpace(phone) == "" || strings.TrimSpace(nid) == "" {
-		return nil, NewError(http.StatusBadRequest, "phone number and NID/ID number are required")
+	if strings.TrimSpace(phone) == "" {
+		return nil, NewError(http.StatusBadRequest, "phone number is required")
 	}
 	now := time.Now()
 	fields := map[string]any{
