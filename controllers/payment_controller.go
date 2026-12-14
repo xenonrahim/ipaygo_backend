@@ -1111,6 +1111,25 @@ func resolveFrontendBaseURL(c *gin.Context) string {
 	if origin := strings.TrimSpace(c.GetHeader("Origin")); origin != "" && !strings.Contains(origin, ":8080") && !strings.Contains(origin, ":8081") {
 		return strings.TrimRight(origin, "/")
 	}
+	host := strings.TrimSpace(c.GetHeader("X-Forwarded-Host"))
+	if host == "" && c.Request != nil {
+		host = strings.TrimSpace(c.Request.Host)
+	}
+	if idx := strings.Index(host, ","); idx != -1 {
+		host = strings.TrimSpace(host[:idx])
+	}
+	if host != "" && !strings.HasPrefix(host, "localhost") && !strings.HasPrefix(host, "127.0.0.1") {
+		scheme := "http"
+		if proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")); proto != "" {
+			if idx := strings.Index(proto, ","); idx != -1 {
+				proto = strings.TrimSpace(proto[:idx])
+			}
+			scheme = proto
+		} else if (c.Request != nil && c.Request.TLS != nil) || !strings.Contains(host, ":") {
+			scheme = "https"
+		}
+		return scheme + "://" + host
+	}
 	return "http://localhost:3000"
 }
 
