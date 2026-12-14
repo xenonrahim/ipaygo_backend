@@ -1238,7 +1238,10 @@ func (f TxnFilter) apply(q *gorm.DB) *gorm.DB {
 	}
 	if s := strings.TrimSpace(f.Search); s != "" {
 		like := "%" + s + "%"
-		q = q.Where("t.reference ILIKE ? OR t.note ILIKE ? OR t.mfs_number ILIKE ? OR u.name ILIKE ?", like, like, like, like)
+		q = q.Where(
+			`t.reference ILIKE ? OR t.mfs_number ILIKE ? OR t.upstream_trxid ILIKE ? OR t.note ILIKE ? OR u.name ILIKE ? OR EXISTS (SELECT 1 FROM payment_sessions ps WHERE ps.transaction_id = t.id AND (UPPER(ps.trx_id) = UPPER(?) OR ps.trx_id ILIKE ?))`,
+			like, like, like, like, like, s, like,
+		)
 	}
 	if f.From != nil {
 		q = q.Where("t.created_at >= ?", *f.From)

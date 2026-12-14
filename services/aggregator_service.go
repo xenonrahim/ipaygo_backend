@@ -37,18 +37,20 @@ func FindPrimaryActiveAggregator(ctx context.Context, db *gorm.DB) (*models.Aggr
 // ProvisionUpstreamAgent creates a matching member account on the active upstream
 // aggregator panel via POST /api/gateway/create_user and stores the returned
 // one-time credentials on the local agent user record.
-func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User, rawPassword string) {
+func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User, rawPassword string) error {
 	if db == nil || user == nil || user.Role != models.RoleAgent {
-		return
+		return nil
 	}
 
 	agg, err := FindPrimaryActiveAggregator(ctx, db)
 	if err != nil {
 		log.Printf("[aggregator] lookup failed while provisioning agent %d: %v", user.ID, err)
-		return
+		return WrapError(http.StatusInternalServerError, "failed to lookup active aggregator", err)
 	}
 	if agg == nil {
-		return
+		msg := "no active upstream aggregator configured"
+		saveUpstreamSyncError(ctx, db, user, msg)
+		return NewError(http.StatusUnprocessableEntity, msg)
 	}
 
 	bodyBytes, _ := json.Marshal(map[string]any{
@@ -70,7 +72,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 		msg := fmt.Sprintf("invalid aggregator URL: %v", err)
 		saveUpstreamSyncError(ctx, db, user, msg)
 		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, 0, msg, string(redactedReq), "")
-		return
+		return NewError(http.StatusBadGateway, msg)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -85,7 +87,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 		msg := "upstream request failed: " + err.Error()
 		saveUpstreamSyncError(ctx, db, user, msg)
 		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, 0, msg, string(redactedReq), "")
-		return
+		return NewError(http.StatusBadGateway, msg)
 	}
 	defer resp.Body.Close()
 
@@ -107,7 +109,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 		log.Printf("[aggregator] create_user parse error for agent=%d: %s", user.ID, msg)
 		saveUpstreamSyncError(ctx, db, user, msg, rawStr)
 		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, string(redactedReq), rawStr)
-		return
+		return NewError(http.StatusBadGateway, msg)
 	}
 
 	if resp.StatusCode != http.StatusOK || !parsed.Success {
@@ -118,7 +120,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 		log.Printf("[aggregator] create_user failed for agent=%d: %s", user.ID, msg)
 		saveUpstreamSyncError(ctx, db, user, msg, rawStr)
 		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, string(redactedReq), rawStr)
-		return
+		return NewError(http.StatusBadGateway, msg)
 	}
 
 	updates := map[string]any{
@@ -131,7 +133,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 	}
 	if err := db.WithContext(ctx).Model(&models.User{}).Where("id = ?", user.ID).Updates(updates).Error; err != nil {
 		log.Printf("[aggregator] failed to save upstream credentials for agent=%d: %v", user.ID, err)
-		return
+		return WrapError(http.StatusInternalServerError, "failed to save upstream credentials", err)
 	}
 
 	user.UpstreamMemberID = parsed.MemberID
@@ -140,6 +142,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 	user.UpstreamAccessKey = parsed.AccessKey
 	user.UpstreamSyncError = ""
 	user.UpstreamResponse = rawStr
+	return nil
 }
 
 func saveUpstreamSyncError(ctx context.Context, db *gorm.DB, user *models.User, msg string, rawResp ...string) {

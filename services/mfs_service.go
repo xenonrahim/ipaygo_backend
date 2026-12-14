@@ -33,6 +33,13 @@ type MFSLookupResult struct {
 	OwnerRole   string `json:"owner_role"`
 }
 
+func requireKYCVerified(actor *models.User) error {
+	if actor != nil && actor.Role != models.RoleAdmin && actor.KYCStatus != models.KYCVerified {
+		return NewError(http.StatusForbidden, "your account KYC is not verified yet — waiting for admin approval")
+	}
+	return nil
+}
+
 func canManageMFSFor(actor *models.User, perms []string, targetID int64) bool {
 	if actor != nil && actor.ID == targetID {
 		return true
@@ -89,8 +96,8 @@ func (s *MFSService) List(ctx context.Context, actor *models.User, perms []strin
 }
 
 func (s *MFSService) Add(ctx context.Context, actor *models.User, perms []string, targetID int64, provider, accountType, number, label string, minAmount, maxAmount, dailyLimit *float64) (*models.MFSAccount, error) {
-	if actor != nil && actor.Role != models.RoleAdmin && actor.KYCStatus != models.KYCVerified {
-		return nil, NewError(http.StatusForbidden, "your account KYC is not verified yet — waiting for admin approval")
+	if err := requireKYCVerified(actor); err != nil {
+		return nil, err
 	}
 	if !canManageMFSFor(actor, perms, targetID) {
 		return nil, NewError(http.StatusForbidden, "not allowed")
@@ -122,6 +129,9 @@ func (s *MFSService) loadMFS(ctx context.Context, id int64) (*models.MFSAccount,
 }
 
 func (s *MFSService) Toggle(ctx context.Context, actor *models.User, perms []string, id int64, active bool, status string) (*models.MFSAccount, error) {
+	if err := requireKYCVerified(actor); err != nil {
+		return nil, err
+	}
 	existing, err := s.loadMFS(ctx, id)
 	if err != nil {
 		return nil, NewError(http.StatusNotFound, "cash point not found")
@@ -159,6 +169,9 @@ func (s *MFSService) Toggle(ctx context.Context, actor *models.User, perms []str
 }
 
 func (s *MFSService) UpdateLimits(ctx context.Context, actor *models.User, perms []string, id int64, minAmount, maxAmount, dailyLimit float64) (*models.MFSAccount, error) {
+	if err := requireKYCVerified(actor); err != nil {
+		return nil, err
+	}
 	existing, err := s.loadMFS(ctx, id)
 	if err != nil {
 		return nil, NewError(http.StatusNotFound, "cash point not found")
@@ -177,6 +190,9 @@ func (s *MFSService) UpdateLimits(ctx context.Context, actor *models.User, perms
 }
 
 func (s *MFSService) Delete(ctx context.Context, actor *models.User, perms []string, id int64) error {
+	if err := requireKYCVerified(actor); err != nil {
+		return err
+	}
 	existing, err := s.loadMFS(ctx, id)
 	if err != nil {
 		return NewError(http.StatusNotFound, "cash point not found")
@@ -373,6 +389,9 @@ func (s *MFSService) prepareUpstreamMFSRequest(
 	pathWithQuery string,
 	body io.Reader,
 ) (*models.Aggregator, *http.Request, string, error) {
+	if err := requireKYCVerified(actor); err != nil {
+		return nil, nil, "", err
+	}
 	acc, err := s.loadMFS(ctx, id)
 	if err != nil {
 		return nil, nil, "", NewError(http.StatusNotFound, "cash point not found")
@@ -1115,6 +1134,31 @@ func (s *MFSService) VerifyTransferInHistory(ctx context.Context, mfsAccountID i
 	return false
 }
 
+// CheckIncomingPaymentOnce performs a single lookup against the upstream
+// aggregator's /api/gateway/history?trxid=...&limit=25 endpoint without retrying.
+func (s *MFSService) CheckIncomingPaymentOnce(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64) (bool, error) {
+	wantTrx := strings.TrimSpace(trxID)
+	if wantTrx == "" {
+		return false, nil
+	}
+	hist, err := s.GetHistoryByID(ctx, mfsAccountID, 25, wantTrx)
+	if err != nil || hist == nil {
+		return false, err
+	}
+	for _, item := range hist.History {
+		if !strings.EqualFold(strings.TrimSpace(item.TxnID), wantTrx) {
+			continue
+		}
+		if isOutgoingDirection(item.Direction) {
+			continue
+		}
+		if math.Abs(item.Amount-expectedAmount) < 0.01 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // VerifyIncomingPayment checks the upstream aggregator history of the receiving SIM
 // for a customer payment with this TrxID and amount. It returns found=true only on an
 // exact TrxID match with the same amount that is not an outgoing entry. When every
@@ -1135,22 +1179,14 @@ func (s *MFSService) VerifyIncomingPayment(ctx context.Context, mfsAccountID int
 			case <-time.After(3 * time.Second):
 			}
 		}
-		hist, err := s.GetHistoryByID(ctx, mfsAccountID, 25, wantTrx)
-		if err != nil || hist == nil {
+		found, err := s.CheckIncomingPaymentOnce(ctx, mfsAccountID, wantTrx, expectedAmount)
+		if err != nil {
 			lastErr = err
 			continue
 		}
 		reached = true
-		for _, item := range hist.History {
-			if !strings.EqualFold(strings.TrimSpace(item.TxnID), wantTrx) {
-				continue
-			}
-			if isOutgoingDirection(item.Direction) {
-				continue
-			}
-			if math.Abs(item.Amount-expectedAmount) < 0.01 {
-				return true, nil
-			}
+		if found {
+			return true, nil
 		}
 	}
 	if !reached {

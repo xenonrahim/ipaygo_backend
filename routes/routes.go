@@ -65,8 +65,8 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	mfsSvc := &services.MFSService{DB: db}
 	chargeSvc := &services.ChargeService{DB: db}
 
-	authCtrl := &controllers.AuthController{Service: authSvc, DB: db}
-	userCtrl := &controllers.UserController{Service: userSvc, DB: db}
+	authCtrl := &controllers.AuthController{Service: authSvc, DB: db, Hub: wsHub}
+	userCtrl := &controllers.UserController{Service: userSvc, DB: db, Hub: wsHub}
 	roleCtrl := &controllers.RoleController{Service: roleSvc}
 	balanceCtrl := &controllers.BalanceController{Service: balanceSvc, DB: db, Hub: wsHub, Cfg: cfg}
 	mfsCtrl := &controllers.MFSController{Service: mfsSvc}
@@ -83,6 +83,10 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	paymentCtrl.StartExpirySweeper(context.Background())
 
 	api := router.Group("/api")
+	api.Use(func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+		c.Next()
+	})
 	api.Use(middleware.RateLimitAndIPBlock(db))
 	{
 		api.POST("/auth/login", authCtrl.Login)
@@ -91,6 +95,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		api.POST("/auth/reset-password", authCtrl.ResetPassword)
 		api.GET("/auth/partners", authCtrl.PublicPartners)
 		api.GET("/brand-settings", brandCtrl.GetBrandSettings)
+		api.GET("/environment", envCtrl.GetEnvironment)
 
 		// Public hosted checkout session & WebSocket status stream
 		api.POST("/payments/demo", paymentCtrl.DemoInitiate)
@@ -140,6 +145,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.PATCH("/users/:id", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateUser)
 			protected.PATCH("/users/:id/status", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.UpdateStatus)
 			protected.PATCH("/users/:id/kyc", middleware.RequireAnyPermission("users:update"), userCtrl.ReviewKYC)
+			protected.PUT("/users/:id/password", middleware.RequireAnyPermission("users:update"), userCtrl.SetPassword)
 			protected.GET("/users/:id/upstream", middleware.RequireAnyPermission("roles:manage", "balance:manage"), userCtrl.GetUserUpstream)
 			protected.POST("/users/:id/sync-upstream", middleware.RequireAnyPermission("users:update", "agents:manage"), userCtrl.SyncUserUpstream)
 			protected.DELETE("/users/:id", middleware.RequireAnyPermission("users:delete"), userCtrl.DeleteUser)

@@ -2,6 +2,8 @@ package services
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"net/http"
 	"strings"
 	"time"
@@ -356,9 +358,58 @@ func (s *UserService) ReviewKYC(ctx context.Context, actor *models.User, targetI
 		fields["partner_id"] = *input.PartnerID
 	}
 
+	// For agents, create their account on the upstream aggregator first before marking KYC verified.
+	if status == models.KYCVerified && target.Role == models.RoleAgent && strings.TrimSpace(target.UpstreamMemberID) == "" {
+		buf := make([]byte, 8)
+		_, _ = rand.Read(buf)
+		pwd := "Ag#" + hex.EncodeToString(buf)
+		if err := ProvisionUpstreamAgent(ctx, s.DB, target, pwd); err != nil {
+			return nil, err
+		}
+	}
+
 	updated, err := models.UpdateUserFields(ctx, s.DB, targetID, fields)
 	if err != nil {
 		return nil, WrapError(http.StatusInternalServerError, "failed to update KYC status", err)
 	}
+	if updated != nil {
+		switch status {
+		case models.KYCVerified:
+			models.NotifyUser(ctx, s.DB, updated.ID, "KYC Verified", "Your account has been verified by an administrator. All modules are now unlocked.", "success", "/overview", nil)
+		case models.KYCRejected:
+			msg := "Your KYC submission was rejected. Please review and resubmit your details."
+			if strings.TrimSpace(input.Note) != "" {
+				msg = "KYC rejected: " + strings.TrimSpace(input.Note)
+			}
+			models.NotifyUser(ctx, s.DB, updated.ID, "KYC Rejected", msg, "danger", "/account", nil)
+		}
+	}
 	return updated, nil
+}
+
+func (s *UserService) SetUserPassword(ctx context.Context, actor *models.User, targetID int64, newPassword string) error {
+	if actor == nil || actor.Role != models.RoleAdmin {
+		return NewError(http.StatusForbidden, "only admins can change user passwords")
+	}
+	if len(newPassword) < 6 {
+		return NewError(http.StatusBadRequest, "password must be at least 6 characters")
+	}
+	target, err := models.FindUserByID(ctx, s.DB, targetID)
+	if err != nil {
+		return WrapError(http.StatusInternalServerError, "database error", err)
+	}
+	if target == nil {
+		return NewError(http.StatusNotFound, "user not found")
+	}
+	hash, err := utils.HashPassword(newPassword)
+	if err != nil {
+		return WrapError(http.StatusInternalServerError, "failed to hash password", err)
+	}
+	if _, err := models.UpdateUserFields(ctx, s.DB, targetID, map[string]any{
+		"password_hash": hash,
+		"token_version": gorm.Expr("token_version + 1"),
+	}); err != nil {
+		return WrapError(http.StatusInternalServerError, "failed to update password", err)
+	}
+	return nil
 }

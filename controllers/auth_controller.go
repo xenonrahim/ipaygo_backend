@@ -6,8 +6,10 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"backend/middleware"
+	"backend/models"
 	"backend/services"
 	"backend/utils"
 
@@ -18,6 +20,7 @@ import (
 type AuthController struct {
 	Service *services.AuthService
 	DB      *gorm.DB
+	Hub     *utils.WSHub
 }
 
 type loginRequest struct {
@@ -72,6 +75,25 @@ func (ac *AuthController) Register(c *gin.Context) {
 	}
 
 	if ac.DB != nil {
+		roleLabel := strings.ToUpper(req.Role[:1]) + strings.ToLower(req.Role[1:])
+		if session != nil && session.User != nil {
+			models.NotifyAdmins(
+				c.Request.Context(),
+				ac.DB,
+				fmt.Sprintf("New %s Signup", roleLabel),
+				fmt.Sprintf("%s (%s) signed up and is awaiting KYC verification", session.User.Name, session.User.Email),
+				"info",
+				"/kyc",
+				nil,
+			)
+			if ac.Hub != nil {
+				ac.Hub.Broadcast("ledger", gin.H{
+					"type":  "notification",
+					"event": "user_registered",
+					"role":  session.User.Role,
+				})
+			}
+		}
 		if smtpCfg, err := utils.LoadSMTPConfig(c.Request.Context(), ac.DB); err == nil && smtpCfg.Enabled {
 			to := req.Email
 			name := req.Name
@@ -112,6 +134,24 @@ func (ac *AuthController) SubmitKYC(c *gin.Context) {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})
 		return
+	}
+	if ac.DB != nil && user != nil {
+		models.NotifyAdmins(
+			c.Request.Context(),
+			ac.DB,
+			"KYC Submitted for Review",
+			fmt.Sprintf("%s (%s) submitted KYC details for approval", user.Name, user.Email),
+			"info",
+			"/kyc",
+			nil,
+		)
+		if ac.Hub != nil {
+			ac.Hub.Broadcast("ledger", gin.H{
+				"type":    "notification",
+				"event":   "kyc_submitted",
+				"user_id": user.ID,
+			})
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"user": user})
 }
@@ -180,6 +220,24 @@ func (ac *AuthController) UpdateProfile(c *gin.Context) {
 		status, msg := services.HTTPStatusAndMessage(err)
 		c.JSON(status, gin.H{"error": msg})
 		return
+	}
+	if ac.DB != nil && user != nil {
+		models.NotifyAdmins(
+			c.Request.Context(),
+			ac.DB,
+			"KYC Submitted for Review",
+			fmt.Sprintf("%s (%s) submitted KYC details for approval", user.Name, user.Email),
+			"info",
+			"/kyc",
+			nil,
+		)
+		if ac.Hub != nil {
+			ac.Hub.Broadcast("ledger", gin.H{
+				"type":    "notification",
+				"event":   "kyc_submitted",
+				"user_id": user.ID,
+			})
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"user": user})
 }

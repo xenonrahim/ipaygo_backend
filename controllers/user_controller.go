@@ -20,6 +20,7 @@ import (
 type UserController struct {
 	Service *services.UserService
 	DB      *gorm.DB
+	Hub     *utils.WSHub
 }
 
 type createUserRequest struct {
@@ -100,8 +101,8 @@ func (uc *UserController) CreateUser(c *gin.Context) {
 		return
 	}
 
-	if uc.DB != nil && user.Role == "agent" {
-		services.ProvisionUpstreamAgent(c.Request.Context(), uc.DB, user, req.Password)
+	if uc.DB != nil && user.Role == models.RoleAgent && user.KYCStatus == models.KYCVerified {
+		_ = services.ProvisionUpstreamAgent(c.Request.Context(), uc.DB, user, req.Password)
 	}
 
 	if uc.DB != nil {
@@ -255,6 +256,14 @@ func (uc *UserController) ReviewKYC(c *gin.Context) {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
+	if uc.Hub != nil && updated != nil {
+		uc.Hub.Broadcast("ledger", gin.H{
+			"type":    "notification",
+			"event":   "kyc_reviewed",
+			"user_id": updated.ID,
+			"status":  updated.KYCStatus,
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{"user": updated})
 }
 
@@ -284,6 +293,10 @@ func (uc *UserController) SyncUserUpstream(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "only agent accounts can be synced to upstream panel"})
 		return
 	}
+	if user.KYCStatus != models.KYCVerified {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "verify agent KYC before syncing to upstream panel"})
+		return
+	}
 	if user.UpstreamMemberID != "" {
 		c.JSON(http.StatusOK, gin.H{"user": user, "synced": true})
 		return
@@ -300,7 +313,7 @@ func (uc *UserController) SyncUserUpstream(c *gin.Context) {
 		pwd = "Ag#" + hex.EncodeToString(buf)
 	}
 
-	services.ProvisionUpstreamAgent(c.Request.Context(), uc.DB, user, pwd)
+	_ = services.ProvisionUpstreamAgent(c.Request.Context(), uc.DB, user, pwd)
 	c.JSON(http.StatusOK, gin.H{
 		"user":   user,
 		"synced": user.UpstreamMemberID != "",
@@ -358,4 +371,27 @@ func (uc *UserController) DeleteUser(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"deleted": true, "id": targetID})
+}
+
+type setUserPasswordRequest struct {
+	Password string `json:"password" binding:"required,min=6"`
+}
+
+func (uc *UserController) SetPassword(c *gin.Context) {
+	targetID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid user id"})
+		return
+	}
+	var req setUserPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password must be at least 6 characters"})
+		return
+	}
+	if err := uc.Service.SetUserPassword(c.Request.Context(), middleware.CurrentUser(c), targetID, req.Password); err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "message": "password updated"})
 }

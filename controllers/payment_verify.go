@@ -51,11 +51,11 @@ func (pc *PaymentController) claimTrxForSession(ctx context.Context, sess *model
 	}
 	now := time.Now()
 	q := pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
-		Where("id = ? AND status IN ?", sess.ID, []string{sessInitiated, sessFailed})
+		Where("id = ? AND status IN ?", sess.ID, []string{sessInitiated, sessFailed, sessPending})
 	if !sess.TestMode {
 		q = q.Where(`NOT EXISTS (SELECT 1 FROM payment_sessions p2
 			WHERE UPPER(p2.trx_id) = UPPER(?) AND p2.id <> ? AND p2.status IN ?)`,
-			trxID, sess.ID, []string{sessVerifying, sessCompleted})
+			trxID, sess.ID, []string{sessVerifying, sessPending, sessCompleted})
 	}
 	res := q.Updates(map[string]any{"trx_id": trxID, "status": sessVerifying, "updated_at": now})
 	if res.Error != nil {
@@ -81,6 +81,9 @@ func (pc *PaymentController) claimTrxForSession(ctx context.Context, sess *model
 		*sess = cur
 		switch cur.Status {
 		case sessCompleted:
+			if !strings.EqualFold(strings.TrimSpace(cur.TrxID), trxID) {
+				return errTrxUsed
+			}
 			return nil // caller returns the completed session as-is
 		case sessVerifying:
 			return errSessBusy
@@ -201,6 +204,29 @@ func (pc *PaymentController) setSessionStatus(ctx context.Context, s models.Paym
 		"updated_at": time.Now(),
 	}).Error
 	s.Status = status
+	if s.TransactionID > 0 && !s.TestMode {
+		switch status {
+		case sessFailed:
+			_ = pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+				Where("id = ? AND status IN ?", s.TransactionID, []string{models.StatusPending, models.StatusProcessing}).
+				Updates(map[string]any{
+					"status": models.StatusFailed,
+					"note":   "TrxID " + s.TrxID + " not found in upstream history",
+				}).Error
+		case sessPending:
+			_ = pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+				Where("id = ? AND status IN ?", s.TransactionID, []string{models.StatusProcessing, models.StatusFailed}).
+				Updates(map[string]any{
+					"status": models.StatusPending,
+				}).Error
+		case sessCancelled:
+			_ = pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+				Where("id = ? AND status IN ?", s.TransactionID, []string{models.StatusPending, models.StatusProcessing, models.StatusFailed}).
+				Updates(map[string]any{
+					"status": models.StatusCancelled,
+				}).Error
+		}
+	}
 	switch status {
 	case sessCompleted:
 		services.DispatchMerchantWebhook(pc.DB, s.MerchantID, "deposit.completed", h2hPaymentPayload(s), s.TestMode)
@@ -317,9 +343,57 @@ func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
 						pc.expireIfTimedOut(ctx, &conv, now)
 					}
 				}
+				pc.sweepPendingLiveSessions(ctx, now)
 			}
 		}
 	}()
+}
+
+// sweepPendingLiveSessions checks pending/verifying live sessions that already have
+// a TrxID against the upstream aggregator's /api/gateway/history?trxid=...&limit=25
+// endpoint and auto-completes them as soon as a matching incoming payment appears.
+func (pc *PaymentController) sweepPendingLiveSessions(ctx context.Context, now time.Time) {
+	var pending []models.PaymentSession
+	cutoff := now.Add(-24 * time.Hour)
+	if err := pc.DB.WithContext(ctx).
+		Where("status IN ? AND trx_id <> '' AND mfs_account_id IS NOT NULL AND mfs_account_id > 0 AND created_at >= ?",
+			[]string{sessPending, sessVerifying}, cutoff).
+		Order("id DESC").
+		Limit(20).
+		Find(&pending).Error; err != nil || len(pending) == 0 {
+		return
+	}
+
+	mfs := &services.MFSService{DB: pc.DB}
+	for _, s := range pending {
+		if s.MFSAccountID == nil || *s.MFSAccountID <= 0 {
+			continue
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		found, err := mfs.CheckIncomingPaymentOnce(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
+		cancel()
+		if err != nil || !found {
+			continue
+		}
+		if s.TransactionID > 0 {
+			_, _, appErr := models.ApproveTransaction(ctx, pc.DB, s.TransactionID, s.MerchantID,
+				"Auto-verified TrxID "+s.TrxID+" via upstream history")
+			if errors.Is(appErr, models.ErrNotPending) {
+				var bt models.BalanceTransaction
+				if lerr := pc.DB.WithContext(ctx).Select("id, status").First(&bt, s.TransactionID).Error; lerr == nil && bt.Status == models.StatusCompleted {
+					pc.setSessionStatus(ctx, s, sessCompleted)
+				} else {
+					pc.setSessionStatus(ctx, s, sessFailed)
+				}
+				continue
+			}
+			if appErr != nil {
+				log.Printf("sweep pending payment %s: approve txn %d failed: %v", s.Token, s.TransactionID, appErr)
+				continue
+			}
+		}
+		pc.setSessionStatus(ctx, s, sessCompleted)
+	}
 }
 
 // startTrxVerification claims the TrxID and kicks off background verification.
@@ -330,6 +404,14 @@ func (pc *PaymentController) startTrxVerification(ctx context.Context, sess *mod
 	}
 	if sess.Status != sessVerifying {
 		return nil // already completed
+	}
+	if sess.TransactionID > 0 && !sess.TestMode {
+		_ = pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+			Where("id = ? AND status IN ?", sess.TransactionID, []string{models.StatusPending, models.StatusProcessing, models.StatusFailed}).
+			Updates(map[string]any{
+				"status": models.StatusProcessing,
+				"note":   "Verifying TrxID " + sess.TrxID,
+			}).Error
 	}
 	if pc.Hub != nil {
 		pc.Hub.Broadcast(sess.Token, gin.H{"type": "status", "status": sessVerifying, "trx_id": sess.TrxID})
@@ -373,7 +455,7 @@ func (pc *PaymentController) updateAndVerifyH2HSession(ctx context.Context, sess
 	if !sess.TestMode {
 		q = q.Where(`NOT EXISTS (SELECT 1 FROM payment_sessions p2
 			WHERE UPPER(p2.trx_id) = UPPER(?) AND p2.id <> ? AND p2.status IN ?)`,
-			trxID, sess.ID, []string{sessVerifying, sessCompleted})
+			trxID, sess.ID, []string{sessVerifying, sessPending, sessCompleted})
 	}
 	res := q.Updates(updates)
 	if res.Error != nil {
@@ -386,10 +468,17 @@ func (pc *PaymentController) updateAndVerifyH2HSession(ctx context.Context, sess
 		return errTrxUsed
 	}
 
-	if newAmount != nil && sess.TransactionID > 0 && !sess.TestMode {
+	if sess.TransactionID > 0 && !sess.TestMode {
+		updates := map[string]any{
+			"status": models.StatusProcessing,
+			"note":   "Verifying TrxID " + trxID,
+		}
+		if newAmount != nil {
+			updates["amount"] = *newAmount
+		}
 		_ = pc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
-			Where("id = ? AND status IN ?", sess.TransactionID, []string{models.StatusPending, models.StatusProcessing}).
-			Update("amount", *newAmount).Error
+			Where("id = ? AND status IN ?", sess.TransactionID, []string{models.StatusPending, models.StatusProcessing, models.StatusFailed}).
+			Updates(updates).Error
 	}
 
 	sess.TrxID = trxID

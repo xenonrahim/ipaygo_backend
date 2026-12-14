@@ -61,6 +61,10 @@ func (dc *DeveloperController) SaveDeveloperConfig(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
+	if kycBlocksPayments(u) {
+		c.JSON(http.StatusForbidden, gin.H{"error": kycNotVerifiedMsg})
+		return
+	}
 	var body struct {
 		Mode        string   `json:"mode"`
 		Keys        []any    `json:"keys"`
@@ -201,6 +205,10 @@ func (dc *DeveloperController) TestWebhook(c *gin.Context) {
 	u := middleware.CurrentUser(c)
 	if u == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	if kycBlocksPayments(u) {
+		c.JSON(http.StatusForbidden, gin.H{"error": kycNotVerifiedMsg})
 		return
 	}
 

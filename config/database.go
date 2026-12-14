@@ -226,9 +226,9 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 	// One TrxID can only back one in-flight or completed payment. Created
 	// best-effort: if old data already has duplicates, the app still starts and
 	// the check in the payment controller keeps protecting new submissions.
-	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_payment_sessions_active_trx
+	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_payment_sessions_active_trx_v2
 		ON payment_sessions (UPPER(trx_id))
-		WHERE trx_id <> '' AND status IN ('verifying', 'completed')`).Error; err != nil {
+		WHERE trx_id <> '' AND status IN ('verifying', 'pending', 'completed')`).Error; err != nil {
 		log.Printf("warning: could not create unique TrxID index (duplicate TrxIDs in existing data?): %v", err)
 	}
 	// Plain lookup index for the duplicate-TrxID check on submit. The partial
@@ -237,6 +237,20 @@ func MigrateAndSeed(ctx context.Context, db *gorm.DB) error {
 	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_payment_sessions_trx_upper
 		ON payment_sessions (UPPER(trx_id))`).Error; err != nil {
 		log.Printf("warning: could not create TrxID lookup index: %v", err)
+	}
+	// Trigram GIN indexes for fast substring ILIKE '%...%' searches on TrxID,
+	// reference, and MFS numbers without full table scans.
+	if err := db.Exec(`CREATE EXTENSION IF NOT EXISTS pg_trgm`).Error; err == nil {
+		for _, idxSQL := range []string{
+			`CREATE INDEX IF NOT EXISTS idx_ps_trx_trgm ON payment_sessions USING gin (trx_id gin_trgm_ops)`,
+			`CREATE INDEX IF NOT EXISTS idx_bt_ref_trgm ON balance_transactions USING gin (reference gin_trgm_ops)`,
+			`CREATE INDEX IF NOT EXISTS idx_bt_mfs_trgm ON balance_transactions USING gin (mfs_number gin_trgm_ops)`,
+			`CREATE INDEX IF NOT EXISTS idx_bt_upstream_trx_trgm ON balance_transactions USING gin (upstream_trxid gin_trgm_ops)`,
+		} {
+			if ierr := db.Exec(idxSQL).Error; ierr != nil {
+				log.Printf("warning: could not create trigram index: %v", ierr)
+			}
+		}
 	}
 	// Ledger listings fetch each row's latest TrxID with
 	// "WHERE transaction_id = ? ORDER BY id DESC LIMIT 1". With many sessions

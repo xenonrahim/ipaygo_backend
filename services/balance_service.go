@@ -76,9 +76,16 @@ func (s *BalanceService) RequestWithdrawal(ctx context.Context, actor *models.Us
 	return s.createMove(ctx, actor, perms, input, false)
 }
 
-func (s *BalanceService) createMove(ctx context.Context, actor *models.User, perms []string, input MoveRequestInput, isDeposit bool) (*models.User, *models.TransactionView, error) {
+func requireBalanceKYC(actor *models.User, perms []string) error {
 	if !isReviewer(perms) && actor.KYCStatus != models.KYCVerified {
-		return nil, nil, NewError(http.StatusForbidden, "your account KYC is not verified yet — waiting for admin approval")
+		return NewError(http.StatusForbidden, "your account KYC is not verified yet — waiting for admin approval")
+	}
+	return nil
+}
+
+func (s *BalanceService) createMove(ctx context.Context, actor *models.User, perms []string, input MoveRequestInput, isDeposit bool) (*models.User, *models.TransactionView, error) {
+	if err := requireBalanceKYC(actor, perms); err != nil {
+		return nil, nil, err
 	}
 	if input.TargetID != actor.ID && !isReviewer(perms) {
 		// A partner may raise a request on behalf of one of its own agents.
@@ -216,6 +223,9 @@ func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, pr
 
 // UpdateDraft edits a draft the actor owns (or any draft, for a reviewer).
 func (s *BalanceService) UpdateDraft(ctx context.Context, actor *models.User, perms []string, txnID int64, patch models.DraftPatch) (*models.User, *models.TransactionView, error) {
+	if err := requireBalanceKYC(actor, perms); err != nil {
+		return nil, nil, err
+	}
 	if _, err := s.authorizeDraft(ctx, actor, perms, txnID); err != nil {
 		return nil, nil, err
 	}
@@ -225,6 +235,9 @@ func (s *BalanceService) UpdateDraft(ctx context.Context, actor *models.User, pe
 
 // SubmitDraft sends a draft in for review; reviewers/admins auto-complete it immediately.
 func (s *BalanceService) SubmitDraft(ctx context.Context, actor *models.User, perms []string, txnID int64) (*models.User, *models.TransactionView, error) {
+	if err := requireBalanceKYC(actor, perms); err != nil {
+		return nil, nil, err
+	}
 	if _, err := s.authorizeDraft(ctx, actor, perms, txnID); err != nil {
 		return nil, nil, err
 	}
@@ -240,6 +253,9 @@ func (s *BalanceService) SubmitDraft(ctx context.Context, actor *models.User, pe
 
 // DeleteDraft discards a draft.
 func (s *BalanceService) DeleteDraft(ctx context.Context, actor *models.User, perms []string, txnID int64) error {
+	if err := requireBalanceKYC(actor, perms); err != nil {
+		return err
+	}
 	if _, err := s.authorizeDraft(ctx, actor, perms, txnID); err != nil {
 		return err
 	}
@@ -252,6 +268,9 @@ func (s *BalanceService) DeleteDraft(ctx context.Context, actor *models.User, pe
 
 // CancelTransaction withdraws a draft or pending request.
 func (s *BalanceService) CancelTransaction(ctx context.Context, actor *models.User, perms []string, txnID int64, reason string) (*models.User, *models.TransactionView, error) {
+	if err := requireBalanceKYC(actor, perms); err != nil {
+		return nil, nil, err
+	}
 	row, err := models.GetTransactionRow(ctx, s.DB, txnID)
 	if err != nil {
 		_, _, mapped := mapBalanceResult(nil, nil, err)
@@ -400,6 +419,9 @@ func (s *BalanceService) SetCreditLimit(ctx context.Context, targetID int64, lim
 // Transfer moves money between two accounts. A partner may only move money to
 // and from agents assigned to it; a reviewer may name any pair.
 func (s *BalanceService) Transfer(ctx context.Context, actor *models.User, perms []string, input TransferInput) (*models.TransferResult, error) {
+	if err := requireBalanceKYC(actor, perms); err != nil {
+		return nil, err
+	}
 	if !canTransfer(perms) {
 		return nil, NewError(http.StatusForbidden, "you are not allowed to transfer balance")
 	}

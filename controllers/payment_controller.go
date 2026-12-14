@@ -108,7 +108,7 @@ func (pc *PaymentController) findMerchantSession(ctx context.Context, lookup str
 }
 
 func (pc *PaymentController) isTestMode(ctx context.Context) bool {
-	raw, err := models.GetPlatformSetting(ctx, pc.DB, "environment", `{"maintenance":false,"testMode":true}`)
+	raw, err := models.GetPlatformSetting(ctx, pc.DB, "environment", `{"maintenance":false,"testMode":true,"gatewayAllMethods":true}`)
 	if err != nil || raw == "" {
 		return true
 	}
@@ -119,6 +119,46 @@ func (pc *PaymentController) isTestMode(ctx context.Context) bool {
 		return env.TestMode
 	}
 	return true
+}
+
+func (pc *PaymentController) isH2HEnabled(ctx context.Context) bool {
+	raw, err := models.GetPlatformSetting(ctx, pc.DB, "environment", `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all","h2hEnabled":true}`)
+	if err != nil || raw == "" {
+		return true
+	}
+	var env struct {
+		H2HEnabled *bool `json:"h2hEnabled"`
+	}
+	if json.Unmarshal([]byte(raw), &env) == nil && env.H2HEnabled != nil {
+		return *env.H2HEnabled
+	}
+	return true
+}
+
+func (pc *PaymentController) gatewayOptionFlags(ctx context.Context) (bool, bool) {
+	raw, err := models.GetPlatformSetting(ctx, pc.DB, "environment", `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all"}`)
+	if err != nil || raw == "" {
+		return true, true
+	}
+	var env struct {
+		GatewayOptionMode   string `json:"gatewayOptionMode"`
+		GatewayAllMethods   *bool  `json:"gatewayAllMethods"`
+		GatewayDirectMethod *bool  `json:"gatewayDirectMethod"`
+	}
+	if json.Unmarshal([]byte(raw), &env) == nil {
+		switch strings.ToLower(strings.TrimSpace(env.GatewayOptionMode)) {
+		case "option1":
+			return true, false
+		case "option2":
+			return false, true
+		case "all":
+			return true, true
+		}
+		opt1 := env.GatewayAllMethods == nil || *env.GatewayAllMethods
+		opt2 := env.GatewayDirectMethod == nil || *env.GatewayDirectMethod
+		return opt1, opt2
+	}
+	return true, true
 }
 
 // kycBlocksPayments reports whether a user may not take payments yet because
@@ -320,6 +360,7 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+	testMode := pc.isTestMode(ctx)
 	acc, err := (&services.MFSService{DB: pc.DB}).SelectOnlineMFSForChannel(ctx, method, mfsType, true)
 	if err != nil {
 		status, msg := services.HTTPStatusAndMessage(err)
@@ -336,7 +377,7 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 	customRef := strings.TrimSpace(req.Reference)
 	if customRef != "" {
 		var existingCount int64
-		if err := pc.DB.WithContext(ctx).Model(&models.SandboxPaymentSession{}).Where("reference = ?", customRef).Count(&existingCount).Error; err == nil && existingCount > 0 {
+		if err := pc.DB.WithContext(ctx).Model(pc.sessionModel(testMode)).Where("reference = ?", customRef).Count(&existingCount).Error; err == nil && existingCount > 0 {
 			c.JSON(http.StatusConflict, gin.H{"error": "reference number already exists, must be unique"})
 			return
 		}
@@ -348,6 +389,35 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 	merchantName := "New Gateway Demo"
 	txnID := int64(0)
 	reference := customRef
+	if !testMode {
+		var admin models.User
+		if err := pc.DB.WithContext(ctx).Where("role = ? AND is_active = ?", models.RoleAdmin, true).Order("id ASC").First(&admin).Error; err != nil || admin.ID == 0 {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "no active admin account available for live demo transaction"})
+			return
+		}
+		_, tv, depErr := models.CreateDeposit(ctx, pc.DB, models.MoveInput{
+			UserID:      admin.ID,
+			RequestedBy: admin.ID,
+			Amount:      amount,
+			Method:      method,
+			MFSType:     mfsType,
+			MFSNumber:   targetNumber,
+			Note:        note,
+		})
+		if depErr != nil || tv == nil {
+			msg := "failed to create live transaction"
+			if depErr != nil {
+				msg = depErr.Error()
+			}
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": msg})
+			return
+		}
+		merchantID = admin.ID
+		txnID = tv.ID
+		if reference == "" {
+			reference = tv.Reference
+		}
+	}
 	if reference == "" {
 		reference = "DEMO-" + strings.ToUpper(strings.TrimPrefix(token, "pay_"))
 	}
@@ -375,7 +445,7 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
 		ExpiresAt:     &expiresAt,
-		TestMode:      true,
+		TestMode:      testMode,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
@@ -820,6 +890,10 @@ func (pc *PaymentController) H2HInitiate(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !pc.isH2HEnabled(c.Request.Context()) {
+		c.JSON(http.StatusForbidden, gin.H{"ok": false, "error": "H2H direct payment initiation is disabled by admin"})
+		return
+	}
 	if kycBlocksPayments(u) {
 		c.JSON(http.StatusForbidden, gin.H{"ok": false, "error": kycNotVerifiedMsg})
 		return
@@ -1075,9 +1149,18 @@ func (pc *PaymentController) H2HCreateCheckoutLink(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+	allowOpt1, allowOpt2 := pc.gatewayOptionFlags(ctx)
 	method := strings.ToLower(strings.TrimSpace(req.Method))
 	if method == "all" || method == "any" {
 		method = ""
+	}
+	if method == "" && !allowOpt1 {
+		c.JSON(http.StatusForbidden, gin.H{"ok": false, "error": "Option 1 (All Methods) gateway checkout is disabled by admin; please specify method (bkash, nagad, or rocket)"})
+		return
+	}
+	if method != "" && !allowOpt2 {
+		c.JSON(http.StatusForbidden, gin.H{"ok": false, "error": "Option 2 (Direct Method) gateway checkout is disabled by admin; please omit method to use All-Methods checkout"})
+		return
 	}
 	mfsType := strings.ToLower(strings.TrimSpace(req.MFSType))
 
@@ -1318,6 +1401,10 @@ func (pc *PaymentController) H2HSubmit(c *gin.Context) {
 func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 	u, keyMode, ok := pc.authenticateMerchantAPIKey(c)
 	if !ok {
+		return
+	}
+	if kycBlocksPayments(u) {
+		c.JSON(http.StatusForbidden, gin.H{"ok": false, "error": kycNotVerifiedMsg})
 		return
 	}
 	var req struct {
