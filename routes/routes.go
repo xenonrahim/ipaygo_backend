@@ -101,6 +101,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		api.POST("/payments/demo", paymentCtrl.DemoInitiate)
 		api.GET("/payments/session/:token", paymentCtrl.GetSession)
 		api.POST("/payments/session/:token/select", paymentCtrl.SelectSessionChannel)
+		api.POST("/payments/session/:token/sender", paymentCtrl.UpdateSessionSender)
 		api.POST("/payments/session/:token/submit", paymentCtrl.SubmitSession)
 		api.POST("/payments/session/:token/cancel", paymentCtrl.CancelSession)
 		api.POST("/payments/session/:token/expire", paymentCtrl.ExpireSession)

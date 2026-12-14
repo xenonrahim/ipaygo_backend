@@ -158,6 +158,7 @@ type TransactionView struct {
 	MFSNumber        string     `gorm:"column:mfs_number" json:"mfs_number,omitempty"`
 	MFSProvider      string     `gorm:"column:mfs_provider" json:"mfs_provider,omitempty"`
 	MFSType          string     `gorm:"column:mfs_type" json:"mfs_type,omitempty"`
+	FromNumber       string     `gorm:"column:from_number" json:"from_number,omitempty"`
 	TrxID            string     `gorm:"column:trx_id" json:"trx_id,omitempty"`
 	CreatedAt        time.Time  `gorm:"column:created_at" json:"created_at"`
 }
@@ -179,6 +180,7 @@ const viewSelect = `
 	t.submitted_at, t.reviewed_at, t.settled_at,
 	t.counterparty_id, cp.name AS counterparty_name, cp.role AS counterparty_role,
 	t.mfs_number, t.mfs_provider, t.mfs_type,
+	COALESCE((SELECT ps.from_number FROM payment_sessions ps WHERE ps.transaction_id = t.id ORDER BY ps.id DESC LIMIT 1), '') AS from_number,
 	COALESCE((SELECT ps.trx_id FROM payment_sessions ps WHERE ps.transaction_id = t.id ORDER BY ps.id DESC LIMIT 1), '') AS trx_id,
 	t.created_at`
 

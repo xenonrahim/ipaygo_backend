@@ -14,7 +14,7 @@ type EnvironmentController struct {
 	DB *gorm.DB
 }
 
-const defaultEnvironmentJSON = `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all","h2hEnabled":true}`
+const defaultEnvironmentJSON = `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all","h2hEnabled":true,"senderNumberPopup":true}`
 
 func (ec *EnvironmentController) GetEnvironment(c *gin.Context) {
 	raw, err := models.GetPlatformSetting(c.Request.Context(), ec.DB, "environment", defaultEnvironmentJSON)

@@ -1734,10 +1734,41 @@ func (pc *PaymentController) H2HListTransactions(c *gin.Context) {
 	})
 }
 
+func (pc *PaymentController) UpdateSessionSender(c *gin.Context) {
+	token := strings.TrimSpace(c.Param("token"))
+	var body struct {
+		FromNumber string `json:"from_number" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.FromNumber) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "from_number is required"})
+		return
+	}
+	ctx := c.Request.Context()
+	sessPtr, err := pc.findSessionByToken(ctx, token)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "payment session not found"})
+		return
+	}
+	sess := *sessPtr
+	fn := strings.TrimSpace(body.FromNumber)
+	if err := pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
+		Where("id = ?", sess.ID).
+		Updates(map[string]any{"from_number": fn, "updated_at": time.Now()}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save sender number"})
+		return
+	}
+	sess.FromNumber = fn
+	if pc.Hub != nil {
+		pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+	}
+	c.JSON(http.StatusOK, gin.H{"session": sess})
+}
+
 func (pc *PaymentController) SubmitSession(c *gin.Context) {
 	token := strings.TrimSpace(c.Param("token"))
 	var body struct {
-		TrxID string `json:"trx_id" binding:"required"`
+		TrxID      string `json:"trx_id" binding:"required"`
+		FromNumber string `json:"from_number"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.TrxID) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "transaction ID (trx_id) is required"})
@@ -1751,6 +1782,12 @@ func (pc *PaymentController) SubmitSession(c *gin.Context) {
 		return
 	}
 	sess := *sessPtr
+	if fn := strings.TrimSpace(body.FromNumber); fn != "" {
+		_ = pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
+			Where("id = ?", sess.ID).
+			Update("from_number", fn).Error
+		sess.FromNumber = fn
+	}
 	if err := pc.startTrxVerification(ctx, &sess, body.TrxID); err != nil {
 		c.JSON(trxClaimHTTPStatus(err), gin.H{"error": err.Error()})
 		return
