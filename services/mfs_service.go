@@ -111,7 +111,7 @@ func (s *MFSService) Add(ctx context.Context, actor *models.User, perms []string
 	case errors.Is(err, models.ErrMFSOwnerRole):
 		return nil, NewError(http.StatusUnprocessableEntity, "only agents and partners can hold MFS numbers")
 	case errors.Is(err, models.ErrDuplicateMFS):
-		return nil, NewError(http.StatusConflict, "this MFS number is already registered to an account")
+		return nil, NewError(http.StatusConflict, "this MFS number is already registered for this provider and account type")
 	case errors.Is(err, models.ErrMFSNotFound):
 		return nil, NewError(http.StatusNotFound, "user not found")
 	case err != nil:

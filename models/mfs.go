@@ -169,9 +169,9 @@ const (
 type MFSAccount struct {
 	ID          int64     `gorm:"primaryKey" json:"id"`
 	UserID      int64     `gorm:"column:user_id;index;not null" json:"user_id"`
-	Provider    string    `gorm:"size:16;not null" json:"provider"`
-	AccountType string    `gorm:"column:account_type;size:16;not null;default:'personal'" json:"account_type"`
-	Number      string    `gorm:"size:24;uniqueIndex;not null" json:"number"`
+	Provider    string    `gorm:"size:16;not null;uniqueIndex:idx_mfs_num_prov_type" json:"provider"`
+	AccountType string    `gorm:"column:account_type;size:16;not null;default:'personal';uniqueIndex:idx_mfs_num_prov_type" json:"account_type"`
+	Number      string    `gorm:"size:24;not null;uniqueIndex:idx_mfs_num_prov_type" json:"number"`
 	Label       string    `gorm:"size:64;not null;default:''" json:"label"`
 	Status      string    `gorm:"size:16;not null;default:'approved'" json:"status"`
 	IsActive    bool      `gorm:"column:is_active;not null;default:true" json:"is_active"`
@@ -254,7 +254,7 @@ func CreateMFSAccount(ctx context.Context, db *gorm.DB, userID int64, provider, 
 	var existing int64
 	if err := db.WithContext(ctx).
 		Model(&MFSAccount{}).
-		Where("number = ? OR regexp_replace(regexp_replace(number, '[^0-9]', '', 'g'), '^880', '0') = ?", number, number).
+		Where("LOWER(provider) = LOWER(?) AND LOWER(account_type) = LOWER(?) AND (number = ? OR regexp_replace(regexp_replace(number, '[^0-9]', '', 'g'), '^880', '0') = ?)", provider, accountType, number, number).
 		Count(&existing).Error; err != nil {
 		return nil, err
 	}

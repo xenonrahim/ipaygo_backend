@@ -240,4 +240,17 @@ func init() {
 			return nil
 		},
 	})
+
+	Register(Migration{
+		Version: "20261215_004",
+		Name:    "mfs_unique_number_provider_type",
+		Up: func(tx *gorm.DB) error {
+			_ = tx.Exec("DROP INDEX IF EXISTS idx_mfs_accounts_number").Error
+			_ = tx.Exec("ALTER TABLE mfs_accounts DROP CONSTRAINT IF EXISTS uni_mfs_accounts_number").Error
+			return tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_mfs_num_prov_type ON mfs_accounts (number, provider, account_type)").Error
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Exec("DROP INDEX IF EXISTS idx_mfs_num_prov_type").Error
+		},
+	})
 }
