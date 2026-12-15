@@ -15,11 +15,14 @@ type EnvironmentController struct {
 	DB *gorm.DB
 }
 
-const defaultEnvironmentJSON = `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all","h2hEnabled":true,"senderNumberPopup":true,"trxEditEnabled":true,"trxEditDelayMinutes":10}`
+const defaultEnvironmentJSON = `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all","h2hEnabled":true,"senderNumberPopup":true,"requireAggregatorOnline":true,"trxEditEnabled":true,"trxEditDelayMinutes":10}`
 
 func applyEnvironmentDefaults(obj map[string]any) {
 	if obj == nil {
 		return
+	}
+	if _, ok := obj["requireAggregatorOnline"]; !ok {
+		obj["requireAggregatorOnline"] = true
 	}
 	if _, ok := obj["trxEditEnabled"]; !ok {
 		obj["trxEditEnabled"] = true

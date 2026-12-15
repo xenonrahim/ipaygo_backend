@@ -887,6 +887,23 @@ func (s *MFSService) checkUpstreamStatusByID(ctx context.Context, id int64) (*MF
 	return &parsed.MFSStatusResult, nil
 }
 
+func (s *MFSService) requireAggregatorOnline(ctx context.Context) bool {
+	if s.DB == nil {
+		return true
+	}
+	raw, err := models.GetPlatformSetting(ctx, s.DB, "environment", `{"requireAggregatorOnline":true}`)
+	if err != nil {
+		return true
+	}
+	var obj struct {
+		RequireAggregatorOnline *bool `json:"requireAggregatorOnline"`
+	}
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj.RequireAggregatorOnline == nil {
+		return true
+	}
+	return *obj.RequireAggregatorOnline
+}
+
 // SelectOnlineMFSForChannel distributes candidate MFS numbers using round-robin
 // and checks /api/gateway/status to prefer an online (active && ready) SIM.
 func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mfsType string, allowOfflineFallback bool) (*models.MFSAccount, error) {
@@ -905,12 +922,15 @@ func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mf
 		return nil, nil
 	}
 
+	requireAgg := s.requireAggregatorOnline(ctx)
+	effectiveFallback := allowOfflineFallback || !requireAgg
+
 	rrKey := strings.ToLower(strings.TrimSpace(provider)) + ":" + strings.ToLower(strings.TrimSpace(mfsType))
 	start := nextRoundRobinStart(rrKey, len(candidates))
 
 	agg, _ := FindPrimaryActiveAggregator(ctx, s.DB)
 	if agg == nil {
-		if !allowOfflineFallback {
+		if !effectiveFallback {
 			return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
 		}
 		chosen := candidates[start]
@@ -931,7 +951,7 @@ func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mf
 		}
 	}
 
-	if allowOfflineFallback {
+	if effectiveFallback {
 		chosen := candidates[start]
 		return &chosen, nil
 	}
@@ -946,11 +966,12 @@ type OnlineMFSChannel struct {
 	Available int      `json:"available"`
 }
 
-// ListOnlineMFSChannels returns all MFS channels (method + mfs_type) that currently have
-// at least one online (active && ready) SIM via the primary aggregator.
+// ListOnlineMFSChannels returns all MFS channels (method + mfs_type) that are available
+// according to the System Settings "requireAggregatorOnline" flag.
 func (s *MFSService) ListOnlineMFSChannels(ctx context.Context) ([]OnlineMFSChannel, error) {
+	requireAgg := s.requireAggregatorOnline(ctx)
 	agg, _ := FindPrimaryActiveAggregator(ctx, s.DB)
-	if agg == nil {
+	if requireAgg && agg == nil {
 		return []OnlineMFSChannel{}, nil
 	}
 
@@ -969,27 +990,30 @@ func (s *MFSService) ListOnlineMFSChannels(ctx context.Context) ([]OnlineMFSChan
 	order := make([]groupKey, 0)
 	grouped := make(map[groupKey][]string)
 
-	// SIM status comes from the shared short-lived cache, and SIMs that need a
-	// fresh upstream check are checked in parallel (bounded), not one by one on
-	// every request.
-	states := make([]cachedSIMState, len(accounts))
-	oks := make([]bool, len(accounts))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	for i := range accounts {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(i int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			states[i], oks[i] = s.getCachedSIMState(ctx, accounts[i].ID, false)
-		}(i)
+	var states []cachedSIMState
+	var oks []bool
+	if requireAgg {
+		states = make([]cachedSIMState, len(accounts))
+		oks = make([]bool, len(accounts))
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 8)
+		for i := range accounts {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				states[i], oks[i] = s.getCachedSIMState(ctx, accounts[i].ID, false)
+			}(i)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	for i, acc := range accounts {
-		if st := states[i]; !oks[i] || !st.Active {
-			continue
+		if requireAgg {
+			if st := states[i]; !oks[i] || !st.Active {
+				continue
+			}
 		}
 		k := groupKey{
 			method:  strings.ToLower(strings.TrimSpace(acc.Provider)),
