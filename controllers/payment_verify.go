@@ -118,9 +118,10 @@ func trxClaimHTTPStatus(err error) int {
 //     money moves; the underlying ledger deposit is cancelled.
 //   - Live sessions are checked against the upstream aggregator history for the
 //     receiving SIM. Only a matching TrxID + amount approves the deposit.
-//     Not found -> session "failed" (customer may retry with the right TrxID).
-//     Upstream unreachable / no SIM on record -> stays "verifying" and admins are
-//     notified to review the pending deposit by hand.
+//     If not found yet (or upstream is unreachable), the session stays
+//     "verifying" (and the ledger transaction stays "processing") while
+//     sweepPendingLiveSessions continues polling /api/gateway/history and
+//     admins are notified. It is only marked "failed" if an admin rejects it.
 func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -158,7 +159,7 @@ func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
 			pc.flagForManualReview(ctx, s, "upstream verification failed: "+upstreamErr.Error())
 			return
 		}
-		pc.setSessionStatus(ctx, s, sessFailed)
+		pc.flagForManualReview(ctx, s, "TrxID not yet found in upstream history; continuing background check")
 		return
 	}
 
