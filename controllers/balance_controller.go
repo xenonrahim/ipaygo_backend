@@ -380,6 +380,109 @@ func (bc *BalanceController) Reverse(c *gin.Context) {
 	bc.respond(c, user, txn, err)
 }
 
+type updateTrxIDRequest struct {
+	TrxID string `json:"trx_id" binding:"required"`
+}
+
+// UpdateTrxID lets an admin update the TrxID on a rejected or sufficiently-aged processing transaction
+// and re-queues it for upstream history verification.
+func (bc *BalanceController) UpdateTrxID(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	var req updateTrxIDRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "trx_id is required"})
+		return
+	}
+	newTrxID := strings.TrimSpace(req.TrxID)
+	if newTrxID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "trx_id is required"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	enabled, delayMinutes := LoadTrxEditSettings(ctx, bc.DB)
+	if !enabled {
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin TrxID editing is disabled in System Settings"})
+		return
+	}
+
+	var bt models.BalanceTransaction
+	if err := bc.DB.WithContext(ctx).First(&bt, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "transaction not found"})
+		return
+	}
+	if bt.Status != models.StatusFailed && bt.Status != models.StatusProcessing {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "TrxID can only be edited for rejected or processing transactions"})
+		return
+	}
+	if bt.Status == models.StatusProcessing && delayMinutes > 0 {
+		if time.Since(bt.CreatedAt) < time.Duration(delayMinutes)*time.Minute {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{
+				"error": fmt.Sprintf("processing transactions can only be edited after %d minutes", delayMinutes),
+			})
+			return
+		}
+	}
+
+	now := time.Now()
+	if err := bc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).Where("id = ?", bt.ID).Updates(map[string]any{
+		"status":         models.StatusProcessing,
+		"upstream_trxid": newTrxID,
+		"note":           "Admin updated TrxID " + newTrxID + " (awaiting verification)",
+		"review_note":    "",
+		"updated_at":     now,
+	}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update transaction"})
+		return
+	}
+
+	var sess models.PaymentSession
+	hasSess := bc.DB.WithContext(ctx).Where("transaction_id = ?", bt.ID).Order("id DESC").First(&sess).Error == nil
+	if hasSess {
+		_ = bc.DB.WithContext(ctx).Model(&models.PaymentSession{}).Where("id = ?", sess.ID).Updates(map[string]any{
+			"trx_id":     newTrxID,
+			"status":     "verifying",
+			"updated_at": now,
+		}).Error
+		sess.TrxID = newTrxID
+		sess.Status = "verifying"
+		if bc.Hub != nil {
+			bc.Hub.Broadcast(sess.Token, gin.H{
+				"type":         "status",
+				"status":       "verifying",
+				"trx_id":       newTrxID,
+				"reference":    sess.Reference,
+				"redirect_url": sess.RedirectURL,
+				"success_url":  sess.SuccessURL,
+			})
+		}
+		if !sess.TestMode && sess.MFSAccountID != nil && *sess.MFSAccountID > 0 {
+			go func(s models.PaymentSession) {
+				checkCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				mfs := &services.MFSService{DB: bc.DB}
+				found, err := mfs.CheckIncomingPaymentOnce(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
+				if err == nil && found {
+					if _, _, appErr := models.ApproveTransaction(checkCtx, bc.DB, s.TransactionID, s.MerchantID, "Auto-verified updated TrxID "+s.TrxID+" via upstream history"); appErr == nil {
+						bc.syncPaymentSession(checkCtx, s.TransactionID, "completed")
+						if bc.Hub != nil {
+							bc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+						}
+					}
+				}
+			}(sess)
+		}
+	}
+
+	if bc.Hub != nil {
+		bc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "trx_id": newTrxID, "status": models.StatusProcessing})
+}
+
 func (bc *BalanceController) SetCreditLimit(c *gin.Context) {
 	targetID, ok := parseID(c)
 	if !ok {
