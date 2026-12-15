@@ -894,7 +894,11 @@ func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mf
 	}
 	if len(candidates) == 0 {
 		if !allowOfflineFallback {
-			return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
+			label := provider
+			if strings.TrimSpace(mfsType) != "" {
+				label = provider + " (" + mfsType + ")"
+			}
+			return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+label)
 		}
 		return nil, nil
 	}

@@ -62,23 +62,12 @@ func NewPaymentToken() string {
 
 func FindActiveMFSListForChannel(ctx context.Context, db *gorm.DB, provider, mfsType string) ([]MFSAccount, error) {
 	var rows []MFSAccount
-	base := db.WithContext(ctx).
-		Where("provider = ? AND is_active = ? AND (status = ? OR status = '')", provider, true, MFSStatusApproved).
-		Order("id ASC")
-
+	q := db.WithContext(ctx).
+		Where("provider = ? AND is_active = ? AND (status = ? OR status = '')", provider, true, MFSStatusApproved)
 	if mfsType != "" {
-		if err := base.Where("account_type = ?", mfsType).Find(&rows).Error; err != nil {
-			return nil, err
-		}
-		if len(rows) > 0 {
-			return rows, nil
-		}
+		q = q.Where("account_type = ?", mfsType)
 	}
-
-	if err := db.WithContext(ctx).
-		Where("provider = ? AND is_active = ? AND (status = ? OR status = '')", provider, true, MFSStatusApproved).
-		Order("id ASC").
-		Find(&rows).Error; err != nil {
+	if err := q.Order("id ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	return rows, nil
