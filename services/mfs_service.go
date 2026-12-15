@@ -1150,17 +1150,33 @@ func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBal
 // SelectWithdrawalSIM selects an online SIM matching the requested provider & mfsType
 // (Personal -> Send Money, Agent -> Cash In) that has sufficient balance (>= requiredAmount),
 // using the short-TTL in-memory cache with no offline fallback.
+// SelectWithdrawalSIM chooses an online MFS SIM with enough balance for a withdrawal.
+// - Receiver mfsType == "agent" (Cash Out): MUST use a Personal SIM (Cash Out goes from Personal -> Agent).
+// - Receiver mfsType == "personal" (Send Money / Cash In): can use Personal (Send Money) or Agent (Cash In) SIM.
 func (s *MFSService) SelectWithdrawalSIM(ctx context.Context, provider, mfsType string, requiredAmount float64) (*models.MFSAccount, error) {
-	senderType := models.MFSTypePersonal
-	if strings.EqualFold(strings.TrimSpace(mfsType), models.MFSTypeAgent) {
-		senderType = models.MFSTypeAgent
-	}
-
-	candidates, err := models.FindActiveMFSListForChannel(ctx, s.DB, provider, senderType)
-	if err != nil {
-		return nil, err
+	wantType := strings.ToLower(strings.TrimSpace(mfsType))
+	var candidates []models.MFSAccount
+	if wantType == models.MFSTypeAgent {
+		list, err := models.FindActiveMFSListForChannel(ctx, s.DB, provider, models.MFSTypePersonal)
+		if err != nil {
+			return nil, err
+		}
+		candidates = list
+	} else {
+		personalList, err := models.FindActiveMFSListForChannel(ctx, s.DB, provider, models.MFSTypePersonal)
+		if err != nil {
+			return nil, err
+		}
+		agentList, err := models.FindActiveMFSListForChannel(ctx, s.DB, provider, models.MFSTypeAgent)
+		if err != nil {
+			return nil, err
+		}
+		candidates = append(personalList, agentList...)
 	}
 	if len(candidates) == 0 {
+		if wantType == models.MFSTypeAgent {
+			return nil, NewError(http.StatusUnprocessableEntity, "no online personal "+provider+" SIM is available for cash out")
+		}
 		return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
 	}
 	agg, _ := FindPrimaryActiveAggregator(ctx, s.DB)
@@ -1168,7 +1184,7 @@ func (s *MFSService) SelectWithdrawalSIM(ctx context.Context, provider, mfsType 
 		return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
 	}
 
-	rrKey := "wdl:" + strings.ToLower(strings.TrimSpace(provider)) + ":" + senderType
+	rrKey := "wdl:" + strings.ToLower(strings.TrimSpace(provider)) + ":" + wantType
 	start := nextRoundRobinStart(rrKey, len(candidates))
 
 	anyOnline := false
@@ -1191,20 +1207,38 @@ func (s *MFSService) SelectWithdrawalSIM(ctx context.Context, provider, mfsType 
 	return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
 }
 
-// SendWithdrawalOnSIM dispatches /api/gateway/transfer_transaction on a specific SIM
-// and updates or invalidates the SIM's cached balance.
-func (s *MFSService) SendWithdrawalOnSIM(ctx context.Context, mfsAccountID int64, receiverNumber string, amount float64, reference string) (*MFSTransferResult, error) {
-	res, err := s.executeUpstreamMFSPostByID(
-		ctx,
-		mfsAccountID,
-		"withdrawal_payout",
-		"/api/gateway/transfer_transaction",
-		MFSTransferRequest{
-			Amount:    amount,
-			Receiver:  strings.TrimSpace(receiverNumber),
-			Reference: strings.TrimSpace(reference),
-		},
+// SendWithdrawalOnSIM dispatches a withdrawal payout on a specific SIM:
+// - Receiver mfsType == "agent" -> /api/gateway/cash_out (from Personal SIM)
+// - Receiver mfsType == "personal" -> /api/gateway/transfer_transaction (Send Money / Cash In)
+func (s *MFSService) SendWithdrawalOnSIM(ctx context.Context, mfsAccountID int64, receiverMFSType, receiverNumber string, amount float64, reference string) (*MFSTransferResult, error) {
+	var (
+		res *MFSTransferResult
+		err error
 	)
+	if strings.EqualFold(strings.TrimSpace(receiverMFSType), models.MFSTypeAgent) {
+		res, err = s.executeUpstreamMFSPostByID(
+			ctx,
+			mfsAccountID,
+			"withdrawal_cash_out",
+			"/api/gateway/cash_out",
+			MFSCashOutRequest{
+				Amount:   amount,
+				Receiver: strings.TrimSpace(receiverNumber),
+			},
+		)
+	} else {
+		res, err = s.executeUpstreamMFSPostByID(
+			ctx,
+			mfsAccountID,
+			"withdrawal_payout",
+			"/api/gateway/transfer_transaction",
+			MFSTransferRequest{
+				Amount:    amount,
+				Receiver:  strings.TrimSpace(receiverNumber),
+				Reference: strings.TrimSpace(reference),
+			},
+		)
+	}
 	if err != nil {
 		InvalidateSIMCache(mfsAccountID)
 		return nil, err
@@ -1457,7 +1491,7 @@ func (s *MFSService) ExecuteWithdrawalPayout(
 	if err != nil {
 		return 0, nil, err
 	}
-	res, err := s.SendWithdrawalOnSIM(ctx, acc.ID, receiverNumber, amount, reference)
+	res, err := s.SendWithdrawalOnSIM(ctx, acc.ID, mfsType, receiverNumber, amount, reference)
 	if err != nil {
 		return 0, nil, err
 	}

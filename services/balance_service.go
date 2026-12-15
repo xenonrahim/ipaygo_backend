@@ -163,7 +163,7 @@ func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, pr
 	tried := map[int64]bool{}
 	for attempt := 0; attempt < 3; attempt++ {
 		tried[usedSIMID] = true
-		res, err = mfsSvc.SendWithdrawalOnSIM(bg, usedSIMID, receiver, amount, reference)
+		res, err = mfsSvc.SendWithdrawalOnSIM(bg, usedSIMID, mfsType, receiver, amount, reference)
 		if err == nil {
 			break
 		}

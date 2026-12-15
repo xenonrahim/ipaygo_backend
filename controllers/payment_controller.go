@@ -1464,10 +1464,8 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 		return
 	}
 	mfsType := strings.ToLower(strings.TrimSpace(req.MFSType))
-	if mfsType == "" {
-		mfsType = models.MFSTypePersonal
-	} else if mfsType != models.MFSTypePersonal && mfsType != models.MFSTypeAgent {
-		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "mfs_type must be personal or agent"})
+	if mfsType != models.MFSTypePersonal && mfsType != models.MFSTypeAgent {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "mfs_type is required and must be personal or agent"})
 		return
 	}
 
