@@ -282,6 +282,7 @@ func (pc *PaymentController) Initiate(c *gin.Context) {
 		Amount:        req.Amount,
 		Method:        method,
 		MFSType:       mfsType,
+		MethodLocked:  true,
 		MFSNumber:     targetNumber,
 		MFSAccountID:  mfsAccID,
 		Note:          strings.TrimSpace(req.Note),
@@ -437,6 +438,7 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 		Amount:        amount,
 		Method:        method,
 		MFSType:       mfsType,
+		MethodLocked:  true,
 		MFSNumber:     targetNumber,
 		MFSAccountID:  mfsAccID,
 		Note:          note,
@@ -492,7 +494,7 @@ func (pc *PaymentController) GetSession(c *gin.Context) {
 	}
 	// Public endpoint (anyone with the checkout link): never include merchant keys here.
 	var availableChannels []services.OnlineMFSChannel
-	if sess.Status == sessInitiated || sess.Status == sessFailed {
+	if !sess.MethodLocked && (sess.Status == sessInitiated || sess.Status == sessFailed) {
 		chans, _ := (&services.MFSService{DB: pc.DB}).ListOnlineMFSChannels(ctx)
 		if sess.TestMode && len(chans) == 0 {
 			chans = sandboxMockChannels()
@@ -1296,6 +1298,7 @@ func (pc *PaymentController) H2HCreateCheckoutLink(c *gin.Context) {
 		Amount:        req.Amount,
 		Method:        method,
 		MFSType:       mfsType,
+		MethodLocked:  method != "",
 		MFSNumber:     mfsNumber,
 		FromNumber:    strings.TrimSpace(req.FromNumber),
 		MFSAccountID:  mfsAccountID,

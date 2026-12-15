@@ -215,4 +215,29 @@ func init() {
 			return tx.Migrator().DropTable(&models.UpstreamHistoryEntry{})
 		},
 	})
+
+	Register(Migration{
+		Version: "20261215_003",
+		Name:    "add_method_locked_to_payment_sessions",
+		Up: func(tx *gorm.DB) error {
+			if !tx.Migrator().HasColumn(&models.PaymentSession{}, "method_locked") {
+				if err := tx.Migrator().AddColumn(&models.PaymentSession{}, "method_locked"); err != nil {
+					return err
+				}
+			}
+			if !tx.Migrator().HasColumn(&models.SandboxPaymentSession{}, "method_locked") {
+				return tx.Migrator().AddColumn(&models.SandboxPaymentSession{}, "method_locked")
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			if tx.Migrator().HasColumn(&models.PaymentSession{}, "method_locked") {
+				_ = tx.Migrator().DropColumn(&models.PaymentSession{}, "method_locked")
+			}
+			if tx.Migrator().HasColumn(&models.SandboxPaymentSession{}, "method_locked") {
+				_ = tx.Migrator().DropColumn(&models.SandboxPaymentSession{}, "method_locked")
+			}
+			return nil
+		},
+	})
 }
