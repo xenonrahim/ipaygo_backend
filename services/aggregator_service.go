@@ -142,6 +142,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 	user.UpstreamAccessKey = parsed.AccessKey
 	user.UpstreamSyncError = ""
 	user.UpstreamResponse = rawStr
+	RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, "", string(redactedReq), rawStr)
 	return nil
 }
 

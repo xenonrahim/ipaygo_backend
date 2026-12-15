@@ -323,9 +323,11 @@ func (gc *GatewayController) TestAggregator(c *gin.Context) {
 	defer resp.Body.Close()
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	errMsg := ""
 	if resp.StatusCode >= 400 {
-		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, resp.StatusCode, "HTTP "+strconv.Itoa(resp.StatusCode), string(req.Payload), string(raw))
+		errMsg = "HTTP " + strconv.Itoa(resp.StatusCode)
 	}
+	services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, resp.StatusCode, errMsg, string(req.Payload), string(raw))
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		parsed = string(raw)
@@ -475,6 +477,7 @@ func (gc *GatewayController) ConfigureAggregatorWebhook(c *gin.Context) {
 		})
 		return
 	}
+	services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, resp.StatusCode, "", string(bodyBytes), string(raw))
 
 	eventsJSON, _ := json.Marshal(events)
 	agg.WebhookURL = webhookURL

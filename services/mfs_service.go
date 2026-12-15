@@ -460,6 +460,7 @@ func (s *MFSService) doUpstreamBalanceGet(ctx context.Context, agg *models.Aggre
 		return nil, NewError(status, msg)
 	}
 
+	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
 	return &parsed.MFSBalanceResult, nil
 }
 
@@ -532,6 +533,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggre
 		return nil, NewError(status, msg)
 	}
 
+	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
 	return &parsed.MFSHistoryResult, nil
 }
 
@@ -620,6 +622,7 @@ func (s *MFSService) doUpstreamMFSPost(
 		return nil, NewError(status, msg)
 	}
 
+	RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, "", string(bodyBytes), string(raw))
 	return &parsed.MFSTransferResult, nil
 }
 
@@ -714,6 +717,7 @@ func (s *MFSService) TriggerDepositCashOut(ctx context.Context, mfsAccountID int
 		return nil, NewError(status, msg)
 	}
 
+	RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, "", string(bodyBytes), string(raw))
 	return &parsed.MFSTransferResult, nil
 }
 
@@ -754,6 +758,7 @@ func (s *MFSService) CheckStatus(ctx context.Context, actor *models.User, perms 
 		return nil, NewError(status, msg)
 	}
 
+	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
 	return &parsed.MFSStatusResult, nil
 }
 
@@ -790,9 +795,19 @@ func (s *MFSService) checkUpstreamStatusByID(ctx context.Context, id int64) (*MF
 		MFSStatusResult
 		Error string `json:"error"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || resp.StatusCode >= 400 || !parsed.Success {
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
 		return nil, errors.New("sim offline or unavailable")
 	}
+	if resp.StatusCode >= 400 || !parsed.Success {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream rejected status check (HTTP %d)", resp.StatusCode)
+		}
+		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		return nil, errors.New("sim offline or unavailable")
+	}
+	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
 	return &parsed.MFSStatusResult, nil
 }
 
