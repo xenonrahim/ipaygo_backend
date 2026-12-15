@@ -837,7 +837,6 @@ func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mf
 		return &chosen, nil
 	}
 
-	var activeFallback *models.MFSAccount
 	for i := 0; i < len(candidates); i++ {
 		cand := candidates[(start+i)%len(candidates)]
 		// Cached status (refreshed at most every simCacheTTL, one upstream call
@@ -846,20 +845,13 @@ func (s *MFSService) SelectOnlineMFSForChannel(ctx context.Context, provider, mf
 		if !ok {
 			continue
 		}
-		if st.Active && st.Ready {
+		if st.Active {
 			chosen := cand
 			return &chosen, nil
-		}
-		if st.Active && activeFallback == nil {
-			cCopy := cand
-			activeFallback = &cCopy
 		}
 	}
 
 	if allowOfflineFallback {
-		if activeFallback != nil {
-			return activeFallback, nil
-		}
 		chosen := candidates[start]
 		return &chosen, nil
 	}
@@ -916,7 +908,7 @@ func (s *MFSService) ListOnlineMFSChannels(ctx context.Context) ([]OnlineMFSChan
 	wg.Wait()
 
 	for i, acc := range accounts {
-		if st := states[i]; !oks[i] || !st.Active || !st.Ready {
+		if st := states[i]; !oks[i] || !st.Active {
 			continue
 		}
 		k := groupKey{
@@ -1002,14 +994,14 @@ func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBal
 			return st, false, false
 		}
 		ttl := simCacheTTL
-		if !st.Active || !st.Ready {
+		if !st.Active {
 			ttl = simOfflineTTL
 		}
-		usable := time.Since(st.CheckedAt) < ttl && (!needBalance || st.HasBalance || !st.Active || !st.Ready)
+		usable := time.Since(st.CheckedAt) < ttl && (!needBalance || st.HasBalance || !st.Active)
 		return st, ok, usable
 	}
 	if st, _, usable := fresh(); usable {
-		return st, st.Active || st.Ready
+		return st, st.Active
 	}
 
 	// Many requests may find the same SIM stale at once; only one of them asks
@@ -1020,7 +1012,7 @@ func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBal
 	defer mu.Unlock()
 	st, had, usable := fresh()
 	if usable {
-		return st, st.Active || st.Ready
+		return st, st.Active
 	}
 
 	statusRes, err := s.checkUpstreamStatusByID(ctx, simID)
@@ -1035,7 +1027,7 @@ func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBal
 		Ready:     statusRes.Ready,
 		CheckedAt: time.Now(),
 	}
-	if needBalance && next.Active && next.Ready {
+	if needBalance && next.Active {
 		if balRes, balErr := s.checkUpstreamBalanceByID(ctx, simID); balErr == nil && balRes != nil {
 			next.Balance = balRes.Balance
 			next.HasBalance = true
@@ -1079,7 +1071,7 @@ func (s *MFSService) SelectWithdrawalSIM(ctx context.Context, provider, mfsType 
 	for i := 0; i < len(candidates); i++ {
 		cand := candidates[(start+i)%len(candidates)]
 		st, ok := s.getCachedSIMState(ctx, cand.ID, true)
-		if !ok || !st.Active || !st.Ready {
+		if !ok || !st.Active {
 			continue
 		}
 		anyOnline = true
