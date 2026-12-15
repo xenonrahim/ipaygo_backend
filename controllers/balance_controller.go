@@ -459,28 +459,87 @@ func (bc *BalanceController) UpdateTrxID(c *gin.Context) {
 				"success_url":  sess.SuccessURL,
 			})
 		}
-		if !sess.TestMode && sess.MFSAccountID != nil && *sess.MFSAccountID > 0 {
-			go func(s models.PaymentSession) {
-				checkCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				mfs := &services.MFSService{DB: bc.DB}
-				found, err := mfs.CheckIncomingPaymentOnce(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
-				if err == nil && found {
-					if _, _, appErr := models.ApproveTransaction(checkCtx, bc.DB, s.TransactionID, s.MerchantID, "Auto-verified updated TrxID "+s.TrxID+" via upstream history"); appErr == nil {
-						bc.syncPaymentSession(checkCtx, s.TransactionID, "completed")
-						if bc.Hub != nil {
-							bc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
-						}
-					}
-				}
-			}(sess)
-		}
 	}
 
 	if bc.Hub != nil {
 		bc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "trx_id": newTrxID, "status": models.StatusProcessing})
+}
+
+// ReverifyTransaction manually checks upstream aggregator history once for a processing transaction
+// and approves it if a matching incoming payment is found.
+func (bc *BalanceController) ReverifyTransaction(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	var bt models.BalanceTransaction
+	if err := bc.DB.WithContext(ctx).First(&bt, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "transaction not found"})
+		return
+	}
+	if bt.Status != models.StatusProcessing {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "only processing transactions can be re-verified"})
+		return
+	}
+
+	var sess models.PaymentSession
+	if err := bc.DB.WithContext(ctx).Where("transaction_id = ?", bt.ID).Order("id DESC").First(&sess).Error; err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "no payment session linked to this transaction"})
+		return
+	}
+	trxID := strings.TrimSpace(sess.TrxID)
+	if trxID == "" {
+		trxID = strings.TrimSpace(bt.UpstreamTrxID)
+	}
+	if trxID == "" {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "no TrxID on this transaction"})
+		return
+	}
+	if sess.TestMode {
+		c.JSON(http.StatusOK, gin.H{"ok": true, "verified": false, "message": "Sandbox session cannot be verified against live upstream history"})
+		return
+	}
+	if sess.MFSAccountID == nil || *sess.MFSAccountID <= 0 {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "no receiving MFS SIM linked to this transaction"})
+		return
+	}
+
+	mfs := &services.MFSService{DB: bc.DB}
+	found, err := mfs.CheckIncomingPaymentOnce(ctx, *sess.MFSAccountID, trxID, sess.Amount)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream history check failed: " + err.Error()})
+		return
+	}
+	if !found {
+		c.JSON(http.StatusOK, gin.H{
+			"ok":       true,
+			"verified": false,
+			"message":  "TrxID not found in upstream history yet (still processing)",
+		})
+		return
+	}
+
+	actor := middleware.CurrentUser(c)
+	reviewerID := int64(0)
+	if actor != nil {
+		reviewerID = actor.ID
+	}
+	if _, _, appErr := models.ApproveTransaction(ctx, bc.DB, bt.ID, reviewerID, "Manually re-verified TrxID "+trxID+" via upstream history"); appErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "TrxID matched, but failed to approve: " + appErr.Error()})
+		return
+	}
+	bc.syncPaymentSession(ctx, bt.ID, "completed")
+	if bc.Hub != nil {
+		bc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":       true,
+		"verified": true,
+		"message":  "TrxID verified and transaction approved",
+	})
 }
 
 func (bc *BalanceController) SetCreditLimit(c *gin.Context) {
