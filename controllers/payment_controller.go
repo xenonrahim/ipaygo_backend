@@ -1195,7 +1195,8 @@ func (pc *PaymentController) H2HCreateCheckoutLink(c *gin.Context) {
 		switch mfsType {
 		case models.MFSTypePersonal, models.MFSTypeMerchant, models.MFSTypeAgent:
 		case "":
-			mfsType = models.MFSTypeAgent
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "mfs_type is required when method is specified (personal, merchant, or agent)"})
+			return
 		default:
 			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "mfs_type must be personal, merchant, or agent"})
 			return
@@ -1223,12 +1224,14 @@ func (pc *PaymentController) H2HCreateCheckoutLink(c *gin.Context) {
 	}
 
 	customRef := strings.TrimSpace(req.Reference)
-	if customRef != "" {
-		var existingCount int64
-		if err := pc.DB.WithContext(ctx).Model(pc.sessionModel(isSandbox)).Where("reference = ?", customRef).Count(&existingCount).Error; err == nil && existingCount > 0 {
-			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": "reference number already exists, must be unique"})
-			return
-		}
+	if customRef == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "reference is required and must be unique"})
+		return
+	}
+	var existingCount int64
+	if err := pc.DB.WithContext(ctx).Model(pc.sessionModel(isSandbox)).Where("reference = ?", customRef).Count(&existingCount).Error; err == nil && existingCount > 0 {
+		c.JSON(http.StatusConflict, gin.H{"ok": false, "error": "reference number already exists, must be unique"})
+		return
 	}
 
 	var txnID int64
