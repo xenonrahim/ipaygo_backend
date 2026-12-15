@@ -228,6 +228,8 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.GET("/gateway/error-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ListUpstreamErrorLogs)
 			protected.DELETE("/gateway/error-logs/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.DeleteUpstreamErrorLog)
 			protected.DELETE("/gateway/error-logs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ClearUpstreamErrorLogs)
+			protected.GET("/gateway/history-entries", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.ListUpstreamHistoryEntries)
+			protected.POST("/gateway/history-entries/sync", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.SyncUpstreamHistoryEntries)
 			protected.PUT("/gateway/routing", middleware.RequireAnyPermission("roles:manage", "balance:manage"), gatewayCtrl.SaveGatewayRouting)
 			protected.PUT("/brand-settings", middleware.RequireAnyPermission("roles:manage", "balance:manage"), brandCtrl.SaveBrandSettings)
 

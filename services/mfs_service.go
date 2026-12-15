@@ -18,6 +18,7 @@ import (
 	"backend/models"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type MFSService struct {
@@ -277,6 +278,7 @@ type MFSHistoryResult struct {
 	Bank      string           `json:"bank"`
 	Count     int              `json:"count"`
 	History   []MFSHistoryItem `json:"history"`
+	Txn       *MFSHistoryItem  `json:"txn,omitempty"`
 	MemberID  string           `json:"member_id"`
 	SimNumber string           `json:"sim_number"`
 	SimType   string           `json:"sim_type"`
@@ -480,10 +482,71 @@ func (s *MFSService) GetHistory(ctx context.Context, actor *models.User, perms [
 	if err != nil {
 		return nil, err
 	}
-	return s.doUpstreamHistoryGet(ctx, agg, req, endpoint)
+	return s.doUpstreamHistoryGet(ctx, id, agg, req, endpoint)
+}
+
+// ErrUpstreamRateLimited is returned when the upstream MFS provider is in a rate-limit cooldown.
+var ErrUpstreamRateLimited = errors.New("upstream rate limited; cooling down")
+
+var (
+	historyLimiterMu      sync.Mutex
+	historyRateLimitUntil = map[int64]time.Time{}
+	historyFullListLastAt = map[int64]time.Time{}
+	historySweepLastAt    = map[string]time.Time{}
+)
+
+func isHistoryRateLimited(mfsAccountID int64) bool {
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	until, ok := historyRateLimitUntil[mfsAccountID]
+	return ok && time.Now().Before(until)
+}
+
+func setHistoryRateLimited(mfsAccountID int64, d time.Duration) {
+	if mfsAccountID <= 0 {
+		return
+	}
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	historyRateLimitUntil[mfsAccountID] = time.Now().Add(d)
+}
+
+func canFetchFullHistoryList(mfsAccountID int64, cooldown time.Duration) bool {
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	if until, ok := historyRateLimitUntil[mfsAccountID]; ok && time.Now().Before(until) {
+		return false
+	}
+	if last, ok := historyFullListLastAt[mfsAccountID]; ok && time.Since(last) < cooldown {
+		return false
+	}
+	historyFullListLastAt[mfsAccountID] = time.Now()
+	return true
+}
+
+// ShouldPollHistoryUpstream enforces a per-session cooldown for background sweeper
+// upstream calls so we do not trigger provider rate limits (e.g. TOO_MANY_API_CALLS).
+func (s *MFSService) ShouldPollHistoryUpstream(mfsAccountID int64, trxID string, cooldown time.Duration) bool {
+	if mfsAccountID <= 0 {
+		return false
+	}
+	key := fmt.Sprintf("%d:%s", mfsAccountID, strings.ToUpper(strings.TrimSpace(trxID)))
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	if until, ok := historyRateLimitUntil[mfsAccountID]; ok && time.Now().Before(until) {
+		return false
+	}
+	if last, ok := historySweepLastAt[key]; ok && time.Since(last) < cooldown {
+		return false
+	}
+	historySweepLastAt[key] = time.Now()
+	return true
 }
 
 func (s *MFSService) GetHistoryByID(ctx context.Context, id int64, limit int, trxid string) (*MFSHistoryResult, error) {
+	if isHistoryRateLimited(id) {
+		return nil, ErrUpstreamRateLimited
+	}
 	if limit <= 0 {
 		limit = 20
 	} else if limit > 200 {
@@ -498,10 +561,10 @@ func (s *MFSService) GetHistoryByID(ctx context.Context, id int64, limit int, tr
 	if err != nil {
 		return nil, err
 	}
-	return s.doUpstreamHistoryGet(ctx, agg, req, endpoint)
+	return s.doUpstreamHistoryGet(ctx, id, agg, req, endpoint)
 }
 
-func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggregator, req *http.Request, endpoint string) (*MFSHistoryResult, error) {
+func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, mfsAccountID int64, agg *models.Aggregator, req *http.Request, endpoint string) (*MFSHistoryResult, error) {
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
@@ -525,6 +588,9 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggre
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected history check (HTTP %d)", resp.StatusCode)
 		}
+		if strings.Contains(strings.ToUpper(msg), "TOO_MANY_API_CALLS") || strings.Contains(strings.ToLower(msg), "rate limit") {
+			setHistoryRateLimited(mfsAccountID, 2*time.Minute)
+		}
 		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, msg, req.Header, "", string(raw))
 		status := http.StatusBadGateway
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
@@ -533,7 +599,15 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggre
 		return nil, NewError(status, msg)
 	}
 
+	if parsed.Txn != nil && strings.TrimSpace(parsed.Txn.TxnID) != "" && len(parsed.History) == 0 {
+		parsed.History = []MFSHistoryItem{*parsed.Txn}
+		if parsed.Count == 0 {
+			parsed.Count = 1
+		}
+	}
+
 	RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "", req.Header, "", string(raw))
+	s.saveHistoryEntries(ctx, mfsAccountID, agg.Code, &parsed.MFSHistoryResult)
 	return &parsed.MFSHistoryResult, nil
 }
 
@@ -1113,12 +1187,111 @@ func (s *MFSService) SendWithdrawalOnSIM(ctx context.Context, mfsAccountID int64
 	return res, nil
 }
 
-// VerifyTransferInHistory polls /api/gateway/history for trxID and verifies that both
-// the TrxID and amount match before auto-approving a withdrawal.
+// saveHistoryEntries upserts upstream panel history items into upstream_history_entries keyed by txn_id.
+func (s *MFSService) saveHistoryEntries(ctx context.Context, mfsAccountID int64, aggregatorCode string, res *MFSHistoryResult) {
+	if s.DB == nil || res == nil || len(res.History) == 0 {
+		return
+	}
+	fallbackMSISDN := models.NormalizeMFSNumber(res.SimNumber)
+	seen := make(map[string]struct{}, len(res.History))
+	entries := make([]models.UpstreamHistoryEntry, 0, len(res.History))
+	now := time.Now()
+	for _, item := range res.History {
+		txnID := strings.ToUpper(strings.TrimSpace(item.TxnID))
+		if txnID == "" {
+			continue
+		}
+		if _, dup := seen[txnID]; dup {
+			continue
+		}
+		seen[txnID] = struct{}{}
+		msisdn := models.NormalizeMFSNumber(item.MSISDN)
+		if msisdn == "" {
+			msisdn = fallbackMSISDN
+		}
+		entries = append(entries, models.UpstreamHistoryEntry{
+			MFSAccountID:      mfsAccountID,
+			AggregatorCode:    strings.TrimSpace(aggregatorCode),
+			UpstreamID:        item.ID,
+			Operator:          strings.TrimSpace(item.Operator),
+			AccountType:       strings.TrimSpace(item.AccountType),
+			MSISDN:            msisdn,
+			TxnID:             txnID,
+			Direction:         strings.TrimSpace(item.Direction),
+			TxnType:           strings.TrimSpace(item.TxnType),
+			Amount:            item.Amount,
+			Fee:               item.Fee,
+			Counterparty:      strings.TrimSpace(item.Counterparty),
+			BalanceAfter:      item.BalanceAfter,
+			Source:            strings.TrimSpace(item.Source),
+			UpstreamCreatedAt: item.CreatedAt,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		})
+	}
+	if len(entries) == 0 {
+		return
+	}
+	_ = s.DB.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "txn_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"mfs_account_id", "aggregator_code", "upstream_id", "operator",
+			"account_type", "msisdn", "direction", "txn_type", "amount",
+			"fee", "counterparty", "balance_after", "source", "upstream_created_at", "updated_at",
+		}),
+	}).CreateInBatches(&entries, 100).Error
+}
+
+// findHistoryEntryInCache checks the local upstream_history_entries table first
+// before querying the upstream aggregator's /api/gateway/history endpoint.
+func (s *MFSService) findHistoryEntryInCache(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64, incomingOnly bool) bool {
+	if s.DB == nil {
+		return false
+	}
+	wantTrx := strings.ToUpper(strings.TrimSpace(trxID))
+	if wantTrx == "" {
+		return false
+	}
+	var entry models.UpstreamHistoryEntry
+	if err := s.DB.WithContext(ctx).
+		Where("UPPER(txn_id) = ?", wantTrx).
+		First(&entry).Error; err != nil {
+		return false
+	}
+	if incomingOnly && isOutgoingDirection(entry.Direction) {
+		return false
+	}
+	if math.Abs(entry.Amount-expectedAmount) >= 0.01 {
+		return false
+	}
+	if mfsAccountID > 0 {
+		if entry.MFSAccountID == mfsAccountID {
+			return true
+		}
+		var acc models.MFSAccount
+		if err := s.DB.WithContext(ctx).Select("id, number").First(&acc, mfsAccountID).Error; err == nil {
+			simNorm := models.NormalizeMFSNumber(acc.Number)
+			entryNorm := models.NormalizeMFSNumber(entry.MSISDN)
+			if simNorm != "" && entryNorm != "" && simNorm == entryNorm {
+				return true
+			}
+		}
+		if entry.MFSAccountID != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// VerifyTransferInHistory checks the local cached panel history first and falls back to
+// polling /api/gateway/history for trxID to verify that both TrxID and amount match.
 func (s *MFSService) VerifyTransferInHistory(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64) bool {
 	wantTrx := strings.TrimSpace(trxID)
 	if wantTrx == "" {
 		return false
+	}
+	if s.findHistoryEntryInCache(ctx, mfsAccountID, wantTrx, expectedAmount, false) {
+		return true
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		if attempt > 0 {
@@ -1141,29 +1314,56 @@ func (s *MFSService) VerifyTransferInHistory(ctx context.Context, mfsAccountID i
 	return false
 }
 
-// CheckIncomingPaymentOnce performs a single lookup against the upstream
-// aggregator's /api/gateway/history?trxid=...&limit=25 endpoint without retrying.
+// CheckIncomingPaymentCachedOnly checks only the local upstream_history_entries table
+// without making any upstream HTTP call.
+func (s *MFSService) CheckIncomingPaymentCachedOnly(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64) bool {
+	return s.findHistoryEntryInCache(ctx, mfsAccountID, trxID, expectedAmount, true)
+}
+
+func matchHistoryItems(items []MFSHistoryItem, wantTrx string, expectedAmount float64, incomingOnly bool) bool {
+	for _, item := range items {
+		if !strings.EqualFold(strings.TrimSpace(item.TxnID), wantTrx) {
+			continue
+		}
+		if incomingOnly && isOutgoingDirection(item.Direction) {
+			continue
+		}
+		if math.Abs(item.Amount-expectedAmount) < 0.01 {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckIncomingPaymentOnce checks:
+// 1. Local upstream_history_entries table first.
+// 2. Upstream GET /api/gateway/history?trxid=<wantTrx>&limit=25 (and caches results).
+// 3. Fallback to upstream full recent list GET /api/gateway/history?limit=50 (and caches results).
 func (s *MFSService) CheckIncomingPaymentOnce(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64) (bool, error) {
 	wantTrx := strings.TrimSpace(trxID)
 	if wantTrx == "" {
 		return false, nil
 	}
+	if s.findHistoryEntryInCache(ctx, mfsAccountID, wantTrx, expectedAmount, true) {
+		return true, nil
+	}
 	hist, err := s.GetHistoryByID(ctx, mfsAccountID, 25, wantTrx)
-	if err != nil || hist == nil {
+	if err == nil && hist != nil && matchHistoryItems(hist.History, wantTrx, expectedAmount, true) {
+		return true, nil
+	}
+	if errors.Is(err, ErrUpstreamRateLimited) {
 		return false, err
 	}
-	for _, item := range hist.History {
-		if !strings.EqualFold(strings.TrimSpace(item.TxnID), wantTrx) {
-			continue
-		}
-		if isOutgoingDirection(item.Direction) {
-			continue
-		}
-		if math.Abs(item.Amount-expectedAmount) < 0.01 {
+	if canFetchFullHistoryList(mfsAccountID, 30*time.Second) {
+		fullHist, fullErr := s.GetHistoryByID(ctx, mfsAccountID, 50, "")
+		if fullErr == nil && fullHist != nil && matchHistoryItems(fullHist.History, wantTrx, expectedAmount, true) {
 			return true, nil
 		}
+		if err != nil && fullErr != nil {
+			return false, fullErr
+		}
 	}
-	return false, nil
+	return false, err
 }
 
 // VerifyIncomingPayment checks the upstream aggregator history of the receiving SIM

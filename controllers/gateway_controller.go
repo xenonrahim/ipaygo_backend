@@ -23,6 +23,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type GatewayController struct {
@@ -596,6 +597,34 @@ func (gc *GatewayController) ReceiveAggregatorWebhook(c *gin.Context) {
 	// Only a correctly signed callback from a configured aggregator may complete a
 	// payment; otherwise anyone could POST a fake "success" and credit a merchant.
 	if sigValid && isSuccess {
+		if logEntry.TrxID != "" && payload.Amount > 0 {
+			now := time.Now()
+			normMSISDN := models.NormalizeMFSNumber(msisdn)
+			var mfsAccID int64
+			if normMSISDN != "" {
+				var acc models.MFSAccount
+				if err := gc.DB.WithContext(ctx).Select("id").Where("number = ?", normMSISDN).First(&acc).Error; err == nil {
+					mfsAccID = acc.ID
+				}
+			}
+			cacheEntry := models.UpstreamHistoryEntry{
+				MFSAccountID:      mfsAccID,
+				AggregatorCode:    matchedCode,
+				MSISDN:            normMSISDN,
+				TxnID:             strings.ToUpper(strings.TrimSpace(logEntry.TrxID)),
+				Direction:         "in",
+				TxnType:           strings.TrimSpace(payload.Event),
+				Amount:            payload.Amount,
+				Source:            "webhook",
+				UpstreamCreatedAt: now.Unix(),
+				CreatedAt:         now,
+				UpdatedAt:         now,
+			}
+			_ = gc.DB.WithContext(ctx).Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "txn_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"aggregator_code", "msisdn", "amount", "source", "updated_at"}),
+			}).Create(&cacheEntry).Error
+		}
 		var sess models.PaymentSession
 		matched := false
 		q := gc.DB.WithContext(ctx).Where("status IN ?", []string{"initiated", "verifying"})
@@ -711,5 +740,133 @@ func (gc *GatewayController) ClearUpstreamWebhookLogs(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// ListUpstreamHistoryEntries returns cached aggregator panel history entries stored by txn_id.
+func (gc *GatewayController) ListUpstreamHistoryEntries(c *gin.Context) {
+	ctx := c.Request.Context()
+	search := strings.TrimSpace(c.Query("search"))
+	operator := strings.ToLower(strings.TrimSpace(c.Query("operator")))
+	direction := strings.ToLower(strings.TrimSpace(c.Query("direction")))
+	mfsIDStr := strings.TrimSpace(c.Query("mfs_account_id"))
+
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	if page < 1 {
+		page = 1
+	}
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 200 {
+		limit = 200
+	}
+
+	q := gc.DB.WithContext(ctx).Model(&models.UpstreamHistoryEntry{})
+	if search != "" {
+		like := "%" + search + "%"
+		q = q.Where("txn_id ILIKE ? OR msisdn ILIKE ? OR counterparty ILIKE ? OR operator ILIKE ?", like, like, like, like)
+	}
+	if operator != "" {
+		q = q.Where("LOWER(operator) = ?", operator)
+	}
+	if direction == "in" {
+		q = q.Where("LOWER(direction) NOT IN ?", []string{"out", "outgoing", "debit", "dr", "sent", "send"})
+	} else if direction == "out" {
+		q = q.Where("LOWER(direction) IN ?", []string{"out", "outgoing", "debit", "dr", "sent", "send"})
+	}
+	if mfsIDStr != "" {
+		if mfsID, err := strconv.ParseInt(mfsIDStr, 10, 64); err == nil && mfsID > 0 {
+			q = q.Where("mfs_account_id = ?", mfsID)
+		}
+	}
+
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to count panel history"})
+		return
+	}
+
+	var entries []models.UpstreamHistoryEntry
+	if err := q.Order("upstream_created_at DESC, id DESC").
+		Offset((page - 1) * limit).
+		Limit(limit).
+		Find(&entries).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load panel history"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"entries": entries,
+		"total":   total,
+		"page":    page,
+		"limit":   limit,
+	})
+}
+
+// SyncUpstreamHistoryEntries fetches fresh history from the upstream aggregator panel
+// for one MFS account (or all active accounts) and saves them into upstream_history_entries.
+func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
+	var req struct {
+		MFSAccountID int64  `json:"mfs_account_id"`
+		TrxID        string `json:"trxid"`
+		Limit        int    `json:"limit"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	if req.Limit <= 0 || req.Limit > 200 {
+		req.Limit = 50
+	}
+
+	ctx := c.Request.Context()
+	mfsSvc := &services.MFSService{DB: gc.DB}
+
+	if req.MFSAccountID > 0 {
+		res, err := mfsSvc.GetHistoryByID(ctx, req.MFSAccountID, req.Limit, strings.TrimSpace(req.TrxID))
+		if err != nil {
+			status, msg := services.HTTPStatusAndMessage(err)
+			c.JSON(status, gin.H{"error": msg})
+			return
+		}
+		count := 0
+		if res != nil {
+			count = len(res.History)
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "synced_count": count, "accounts_synced": 1})
+		return
+	}
+
+	var accounts []models.MFSAccount
+	if err := gc.DB.WithContext(ctx).
+		Where("status = ? AND is_active = ?", "approved", true).
+		Order("id ASC").
+		Limit(20).
+		Find(&accounts).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load MFS accounts"})
+		return
+	}
+
+	syncedCount := 0
+	accountsSynced := 0
+	var lastErr error
+	for _, acc := range accounts {
+		res, err := mfsSvc.GetHistoryByID(ctx, acc.ID, req.Limit, strings.TrimSpace(req.TrxID))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		accountsSynced++
+		if res != nil {
+			syncedCount += len(res.History)
+		}
+	}
+	if accountsSynced == 0 && lastErr != nil {
+		status, msg := services.HTTPStatusAndMessage(lastErr)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":              true,
+		"synced_count":    syncedCount,
+		"accounts_synced": accountsSynced,
+	})
 }
 

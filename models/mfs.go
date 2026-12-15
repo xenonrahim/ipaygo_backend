@@ -218,6 +218,16 @@ func IsValidMFSNumber(provider, normalized string) bool {
 	return reBDMobile11.MatchString(normalized)
 }
 
+// NormalizeBDPhone normalizes a Bangladeshi mobile number (+880/880/spaces/dashes)
+// and validates that it matches 01[3-9]XXXXXXXX (11 digits).
+func NormalizeBDPhone(raw string) (string, bool) {
+	norm := NormalizeMFSNumber(raw)
+	if !reBDMobile11.MatchString(norm) {
+		return "", false
+	}
+	return norm, true
+}
+
 // CreateMFSAccount registers a new cash point for an agent or partner.
 func CreateMFSAccount(ctx context.Context, db *gorm.DB, userID int64, provider, accountType, number, label string, autoApprove bool, minAmount, maxAmount, dailyLimit *float64) (*MFSAccount, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))

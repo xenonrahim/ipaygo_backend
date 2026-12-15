@@ -66,6 +66,31 @@ type UpstreamWebhookLog struct {
 
 func (UpstreamWebhookLog) TableName() string { return "upstream_webhook_logs" }
 
+// UpstreamHistoryEntry caches transaction history items fetched from the upstream
+// aggregator panel (/api/gateway/history) or received via signed webhook, keyed by txn_id.
+type UpstreamHistoryEntry struct {
+	ID                int64     `gorm:"primaryKey" json:"id"`
+	MFSAccountID      int64     `gorm:"column:mfs_account_id;index;not null;default:0" json:"mfs_account_id"`
+	AggregatorCode    string    `gorm:"column:aggregator_code;size:48;index;not null;default:''" json:"aggregator_code"`
+	UpstreamID        int64     `gorm:"column:upstream_id;not null;default:0" json:"upstream_id"`
+	Operator          string    `gorm:"column:operator;size:32;not null;default:''" json:"operator"`
+	AccountType       string    `gorm:"column:account_type;size:32;not null;default:''" json:"account_type"`
+	MSISDN            string    `gorm:"column:msisdn;size:32;index;not null;default:''" json:"msisdn"`
+	TxnID             string    `gorm:"column:txn_id;size:80;uniqueIndex:idx_uhe_txn_id;not null" json:"txn_id"`
+	Direction         string    `gorm:"column:direction;size:32;not null;default:''" json:"direction"`
+	TxnType           string    `gorm:"column:txn_type;size:32;not null;default:''" json:"txn_type"`
+	Amount            float64   `gorm:"column:amount;not null;default:0" json:"amount"`
+	Fee               float64   `gorm:"column:fee;not null;default:0" json:"fee"`
+	Counterparty      string    `gorm:"column:counterparty;size:64;not null;default:''" json:"counterparty"`
+	BalanceAfter      float64   `gorm:"column:balance_after;not null;default:0" json:"balance_after"`
+	Source            string    `gorm:"column:source;size:48;not null;default:''" json:"source"`
+	UpstreamCreatedAt int64     `gorm:"column:upstream_created_at;not null;default:0" json:"upstream_created_at"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func (UpstreamHistoryEntry) TableName() string { return "upstream_history_entries" }
+
 func (a *Aggregator) AfterFind(tx *gorm.DB) error {
 	if a.ChannelsJSON != "" {
 		_ = json.Unmarshal([]byte(a.ChannelsJSON), &a.Channels)

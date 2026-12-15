@@ -204,4 +204,15 @@ func init() {
 			return nil
 		},
 	})
+
+	Register(Migration{
+		Version: "20261215_002",
+		Name:    "create_upstream_history_entries",
+		Up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&models.UpstreamHistoryEntry{})
+		},
+		Down: func(tx *gorm.DB) error {
+			return tx.Migrator().DropTable(&models.UpstreamHistoryEntry{})
+		},
+	})
 }

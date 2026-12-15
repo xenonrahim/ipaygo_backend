@@ -2,9 +2,6 @@ package services
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -357,18 +354,6 @@ func (s *UserService) ReviewKYC(ctx context.Context, actor *models.User, targetI
 			return nil, NewError(http.StatusBadRequest, "partner_id must reference a valid partner")
 		}
 		fields["partner_id"] = *input.PartnerID
-	}
-
-	// For agents, try to create their account on the upstream aggregator.
-	// If upstream provisioning fails, upstream_sync_error is recorded on the user
-	// without blocking local KYC approval.
-	if status == models.KYCVerified && target.Role == models.RoleAgent && strings.TrimSpace(target.UpstreamMemberID) == "" {
-		buf := make([]byte, 8)
-		_, _ = rand.Read(buf)
-		pwd := "Ag#" + hex.EncodeToString(buf)
-		if err := ProvisionUpstreamAgent(ctx, s.DB, target, pwd); err != nil {
-			log.Printf("[kyc] upstream agent provisioning failed for user=%d (continuing KYC approval): %v", target.ID, err)
-		}
 	}
 
 	updated, err := models.UpdateUserFields(ctx, s.DB, targetID, fields)

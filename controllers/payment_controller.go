@@ -1399,6 +1399,14 @@ func (pc *PaymentController) H2HSubmit(c *gin.Context) {
 	if trxID == "" {
 		trxID = strings.TrimSpace(body.TransactionID)
 	}
+	if strings.TrimSpace(body.FromNumber) != "" {
+		normFN, ok := models.NormalizeBDPhone(body.FromNumber)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "from_number must be a valid Bangladeshi mobile number (e.g. 017XXXXXXXX)"})
+			return
+		}
+		body.FromNumber = normFN
+	}
 	if trxID == "" && sess.TrxID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "transaction ID (trx_id) is required"})
 		return
@@ -1762,6 +1770,11 @@ func (pc *PaymentController) UpdateSessionSender(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "from_number is required"})
 		return
 	}
+	fn, ok := models.NormalizeBDPhone(body.FromNumber)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "from_number must be a valid Bangladeshi mobile number (e.g. 017XXXXXXXX)"})
+		return
+	}
 	ctx := c.Request.Context()
 	sessPtr, err := pc.findSessionByToken(ctx, token)
 	if err != nil {
@@ -1769,7 +1782,6 @@ func (pc *PaymentController) UpdateSessionSender(c *gin.Context) {
 		return
 	}
 	sess := *sessPtr
-	fn := strings.TrimSpace(body.FromNumber)
 	if err := pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
 		Where("id = ?", sess.ID).
 		Updates(map[string]any{"from_number": fn, "updated_at": time.Now()}).Error; err != nil {
@@ -1801,7 +1813,12 @@ func (pc *PaymentController) SubmitSession(c *gin.Context) {
 		return
 	}
 	sess := *sessPtr
-	if fn := strings.TrimSpace(body.FromNumber); fn != "" {
+	if strings.TrimSpace(body.FromNumber) != "" {
+		fn, ok := models.NormalizeBDPhone(body.FromNumber)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "from_number must be a valid Bangladeshi mobile number (e.g. 017XXXXXXXX)"})
+			return
+		}
 		_ = pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
 			Where("id = ?", sess.ID).
 			Update("from_number", fn).Error

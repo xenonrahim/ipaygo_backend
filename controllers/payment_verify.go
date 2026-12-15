@@ -367,13 +367,28 @@ func (pc *PaymentController) sweepPendingLiveSessions(ctx context.Context, now t
 
 	mfs := &services.MFSService{DB: pc.DB}
 	for _, s := range pending {
+		if s.TransactionID > 0 {
+			var bt models.BalanceTransaction
+			if lerr := pc.DB.WithContext(ctx).Select("id, status").First(&bt, s.TransactionID).Error; lerr == nil && bt.Status == models.StatusCompleted {
+				pc.setSessionStatus(ctx, s, sessCompleted)
+				continue
+			}
+		}
 		if s.MFSAccountID == nil || *s.MFSAccountID <= 0 {
 			continue
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		found, err := mfs.CheckIncomingPaymentOnce(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
+		found := mfs.CheckIncomingPaymentCachedOnly(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
+		if !found && mfs.ShouldPollHistoryUpstream(*s.MFSAccountID, s.TrxID, 60*time.Second) {
+			var err error
+			found, err = mfs.CheckIncomingPaymentOnce(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
+			if err != nil {
+				cancel()
+				continue
+			}
+		}
 		cancel()
-		if err != nil || !found {
+		if !found {
 			continue
 		}
 		if s.TransactionID > 0 {
@@ -448,7 +463,11 @@ func (pc *PaymentController) updateAndVerifyH2HSession(ctx context.Context, sess
 		updates["amount"] = *newAmount
 	}
 	if fn := strings.TrimSpace(fromNumber); fn != "" {
-		updates["from_number"] = fn
+		normFN, ok := models.NormalizeBDPhone(fn)
+		if !ok {
+			return errors.New("from_number must be a valid Bangladeshi mobile number (e.g. 017XXXXXXXX)")
+		}
+		updates["from_number"] = normFN
 	}
 
 	q := pc.DB.WithContext(ctx).Model(pc.sessionModel(sess.TestMode)).
