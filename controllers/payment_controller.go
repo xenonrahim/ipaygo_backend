@@ -1471,6 +1471,12 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 		return
 	}
 
+	normMFS, ok := models.NormalizeBDPhone(req.MFSNumber)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "mfs_number must be a valid Bangladeshi mobile number (e.g. 017XXXXXXXX)"})
+		return
+	}
+
 	customRef := strings.TrimSpace(req.Reference)
 	ctx := c.Request.Context()
 	token := models.NewPaymentToken()
@@ -1504,7 +1510,7 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 			Amount:       req.Amount,
 			Method:       method,
 			MFSType:      mfsType,
-			MFSNumber:    strings.TrimSpace(req.MFSNumber),
+			MFSNumber:    normMFS,
 			Note:         strings.TrimSpace(req.Note),
 			Status:       "completed",
 			ClientIP:     middleware.ExtractClientIP(c),
@@ -1557,7 +1563,7 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 		Amount:    req.Amount,
 		Method:    method,
 		MFSType:   mfsType,
-		MFSNumber: strings.TrimSpace(req.MFSNumber),
+		MFSNumber: normMFS,
 		Note:      strings.TrimSpace(req.Note),
 	})
 	if err != nil {
