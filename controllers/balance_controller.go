@@ -433,9 +433,8 @@ func (bc *BalanceController) UpdateTrxID(c *gin.Context) {
 		"upstream_trxid": newTrxID,
 		"note":           "Admin updated TrxID " + newTrxID + " (awaiting verification)",
 		"review_note":    "",
-		"updated_at":     now,
 	}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update transaction"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update transaction: " + err.Error()})
 		return
 	}
 
