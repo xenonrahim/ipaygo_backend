@@ -187,4 +187,21 @@ func init() {
 			return nil
 		},
 	})
+
+	Register(Migration{
+		Version: "20261215_001",
+		Name:    "add_request_headers_to_upstream_error_logs",
+		Up: func(tx *gorm.DB) error {
+			if !tx.Migrator().HasColumn(&models.UpstreamErrorLog{}, "request_headers") {
+				return tx.Migrator().AddColumn(&models.UpstreamErrorLog{}, "request_headers")
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			if tx.Migrator().HasColumn(&models.UpstreamErrorLog{}, "request_headers") {
+				return tx.Migrator().DropColumn(&models.UpstreamErrorLog{}, "request_headers")
+			}
+			return nil
+		},
+	})
 }

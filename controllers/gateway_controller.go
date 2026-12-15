@@ -312,7 +312,7 @@ func (gc *GatewayController) TestAggregator(c *gin.Context) {
 	resp, err := client.Do(upReq)
 	durationMs := time.Since(started).Milliseconds()
 	if err != nil {
-		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, 0, "upstream request failed: "+err.Error(), string(req.Payload), "")
+		services.RecordUpstreamLog(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, 0, "upstream request failed: "+err.Error(), upReq.Header, string(req.Payload), "")
 		c.JSON(http.StatusBadGateway, gin.H{
 			"error":       "upstream request failed: " + err.Error(),
 			"duration_ms": durationMs,
@@ -327,7 +327,7 @@ func (gc *GatewayController) TestAggregator(c *gin.Context) {
 	if resp.StatusCode >= 400 {
 		errMsg = "HTTP " + strconv.Itoa(resp.StatusCode)
 	}
-	services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, resp.StatusCode, errMsg, string(req.Payload), string(raw))
+	services.RecordUpstreamLog(c.Request.Context(), gc.DB, agg.Code, "test_call", method, targetURL, resp.StatusCode, errMsg, upReq.Header, string(req.Payload), string(raw))
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		parsed = string(raw)
@@ -457,7 +457,7 @@ func (gc *GatewayController) ConfigureAggregatorWebhook(c *gin.Context) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(upReq)
 	if err != nil {
-		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, 0, err.Error(), string(bodyBytes), "")
+		services.RecordUpstreamLog(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, 0, err.Error(), upReq.Header, string(bodyBytes), "")
 		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream request failed: " + err.Error()})
 		return
 	}
@@ -469,7 +469,7 @@ func (gc *GatewayController) ConfigureAggregatorWebhook(c *gin.Context) {
 		parsed = string(raw)
 	}
 	if resp.StatusCode >= 400 {
-		services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode), string(bodyBytes), string(raw))
+		services.RecordUpstreamLog(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode), upReq.Header, string(bodyBytes), string(raw))
 		c.JSON(http.StatusBadGateway, gin.H{
 			"error":       fmt.Sprintf("upstream rejected webhook configuration (HTTP %d)", resp.StatusCode),
 			"http_status": resp.StatusCode,
@@ -477,7 +477,7 @@ func (gc *GatewayController) ConfigureAggregatorWebhook(c *gin.Context) {
 		})
 		return
 	}
-	services.RecordUpstreamError(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, resp.StatusCode, "", string(bodyBytes), string(raw))
+	services.RecordUpstreamLog(c.Request.Context(), gc.DB, agg.Code, "configure_webhook", http.MethodPost, endpoint, resp.StatusCode, "", upReq.Header, string(bodyBytes), string(raw))
 
 	eventsJSON, _ := json.Marshal(events)
 	agg.WebhookURL = webhookURL

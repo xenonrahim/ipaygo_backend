@@ -41,6 +41,7 @@ type UpstreamErrorLog struct {
 	HTTPStatus     int       `gorm:"column:http_status;not null;default:0" json:"http_status"`
 	SourceIP       string    `gorm:"column:source_ip;size:64;not null;default:''" json:"source_ip"`
 	ErrorMessage   string    `gorm:"column:error_message;type:text;not null;default:''" json:"error_message"`
+	RequestHeaders string    `gorm:"column:request_headers;type:text;not null;default:''" json:"request_headers"`
 	RequestBody    string    `gorm:"column:request_body;type:text;not null;default:''" json:"request_body"`
 	ResponseBody   string    `gorm:"column:response_body;type:text;not null;default:''" json:"response_body"`
 	CreatedAt      time.Time `json:"created_at"`

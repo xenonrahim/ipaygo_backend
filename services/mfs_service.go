@@ -433,7 +433,7 @@ func (s *MFSService) doUpstreamBalanceGet(ctx context.Context, agg *models.Aggre
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, 0, err.Error(), req.Header, "", "")
 		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
 	}
 	defer resp.Body.Close()
@@ -444,7 +444,7 @@ func (s *MFSService) doUpstreamBalanceGet(ctx context.Context, agg *models.Aggre
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", req.Header, "", string(raw))
 		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
 	}
 	if resp.StatusCode >= 400 || !parsed.Success {
@@ -452,7 +452,7 @@ func (s *MFSService) doUpstreamBalanceGet(ctx context.Context, agg *models.Aggre
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected balance check (HTTP %d)", resp.StatusCode)
 		}
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, msg, req.Header, "", string(raw))
 		status := http.StatusBadGateway
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			status = http.StatusUnprocessableEntity
@@ -460,7 +460,7 @@ func (s *MFSService) doUpstreamBalanceGet(ctx context.Context, agg *models.Aggre
 		return nil, NewError(status, msg)
 	}
 
-	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
+	RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_balance", http.MethodGet, endpoint, resp.StatusCode, "", req.Header, "", string(raw))
 	return &parsed.MFSBalanceResult, nil
 }
 
@@ -506,7 +506,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggre
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, 0, err.Error(), req.Header, "", "")
 		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
 	}
 	defer resp.Body.Close()
@@ -517,7 +517,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggre
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", req.Header, "", string(raw))
 		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
 	}
 	if resp.StatusCode >= 400 || !parsed.Success {
@@ -525,7 +525,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggre
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected history check (HTTP %d)", resp.StatusCode)
 		}
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, msg, req.Header, "", string(raw))
 		status := http.StatusBadGateway
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			status = http.StatusUnprocessableEntity
@@ -533,7 +533,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, agg *models.Aggre
 		return nil, NewError(status, msg)
 	}
 
-	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
+	RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "", req.Header, "", string(raw))
 	return &parsed.MFSHistoryResult, nil
 }
 
@@ -595,7 +595,7 @@ func (s *MFSService) doUpstreamMFSPost(
 	client := &http.Client{Timeout: 25 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, 0, err.Error(), string(bodyBytes), "")
+		RecordUpstreamLog(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, 0, err.Error(), req.Header, string(bodyBytes), "")
 		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
 	}
 	defer resp.Body.Close()
@@ -606,7 +606,7 @@ func (s *MFSService) doUpstreamMFSPost(
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, "non-JSON response", string(bodyBytes), string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, "non-JSON response", req.Header, string(bodyBytes), string(raw))
 		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
 	}
 	if resp.StatusCode >= 400 || !parsed.Success {
@@ -614,7 +614,7 @@ func (s *MFSService) doUpstreamMFSPost(
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected %s (HTTP %d)", action, resp.StatusCode)
 		}
-		RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, msg, string(bodyBytes), string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, msg, req.Header, string(bodyBytes), string(raw))
 		status := http.StatusBadGateway
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			status = http.StatusUnprocessableEntity
@@ -622,7 +622,7 @@ func (s *MFSService) doUpstreamMFSPost(
 		return nil, NewError(status, msg)
 	}
 
-	RecordUpstreamError(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, "", string(bodyBytes), string(raw))
+	RecordUpstreamLog(ctx, s.DB, agg.Code, action, http.MethodPost, endpoint, resp.StatusCode, "", req.Header, string(bodyBytes), string(raw))
 	return &parsed.MFSTransferResult, nil
 }
 
@@ -690,7 +690,7 @@ func (s *MFSService) TriggerDepositCashOut(ctx context.Context, mfsAccountID int
 	client := &http.Client{Timeout: 25 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, 0, err.Error(), string(bodyBytes), "")
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, 0, err.Error(), req.Header, string(bodyBytes), "")
 		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
 	}
 	defer resp.Body.Close()
@@ -701,7 +701,7 @@ func (s *MFSService) TriggerDepositCashOut(ctx context.Context, mfsAccountID int
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, "non-JSON response", string(bodyBytes), string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, "non-JSON response", req.Header, string(bodyBytes), string(raw))
 		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
 	}
 	if resp.StatusCode >= 400 || !parsed.Success {
@@ -709,7 +709,7 @@ func (s *MFSService) TriggerDepositCashOut(ctx context.Context, mfsAccountID int
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected cash_out (HTTP %d)", resp.StatusCode)
 		}
-		RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, msg, string(bodyBytes), string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, msg, req.Header, string(bodyBytes), string(raw))
 		status := http.StatusBadGateway
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			status = http.StatusUnprocessableEntity
@@ -717,7 +717,7 @@ func (s *MFSService) TriggerDepositCashOut(ctx context.Context, mfsAccountID int
 		return nil, NewError(status, msg)
 	}
 
-	RecordUpstreamError(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, "", string(bodyBytes), string(raw))
+	RecordUpstreamLog(ctx, s.DB, agg.Code, "deposit_cash_out", http.MethodPost, endpoint, resp.StatusCode, "", req.Header, string(bodyBytes), string(raw))
 	return &parsed.MFSTransferResult, nil
 }
 
@@ -731,7 +731,7 @@ func (s *MFSService) CheckStatus(ctx context.Context, actor *models.User, perms 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, 0, err.Error(), req.Header, "", "")
 		return nil, NewError(http.StatusBadGateway, "upstream request failed: "+err.Error())
 	}
 	defer resp.Body.Close()
@@ -742,7 +742,7 @@ func (s *MFSService) CheckStatus(ctx context.Context, actor *models.User, perms 
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", req.Header, "", string(raw))
 		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
 	}
 	if resp.StatusCode >= 400 || !parsed.Success {
@@ -750,7 +750,7 @@ func (s *MFSService) CheckStatus(ctx context.Context, actor *models.User, perms 
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected status check (HTTP %d)", resp.StatusCode)
 		}
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, msg, req.Header, "", string(raw))
 		status := http.StatusBadGateway
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			status = http.StatusUnprocessableEntity
@@ -758,7 +758,7 @@ func (s *MFSService) CheckStatus(ctx context.Context, actor *models.User, perms 
 		return nil, NewError(status, msg)
 	}
 
-	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
+	RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "", req.Header, "", string(raw))
 	return &parsed.MFSStatusResult, nil
 }
 
@@ -786,7 +786,7 @@ func (s *MFSService) checkUpstreamStatusByID(ctx context.Context, id int64) (*MF
 	client := &http.Client{Timeout: 6 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, 0, err.Error(), "", "")
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, 0, err.Error(), req.Header, "", "")
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -796,7 +796,7 @@ func (s *MFSService) checkUpstreamStatusByID(ctx context.Context, id int64) (*MF
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", req.Header, "", string(raw))
 		return nil, errors.New("sim offline or unavailable")
 	}
 	if resp.StatusCode >= 400 || !parsed.Success {
@@ -804,10 +804,10 @@ func (s *MFSService) checkUpstreamStatusByID(ctx context.Context, id int64) (*MF
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected status check (HTTP %d)", resp.StatusCode)
 		}
-		RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, msg, "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, msg, req.Header, "", string(raw))
 		return nil, errors.New("sim offline or unavailable")
 	}
-	RecordUpstreamError(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "", "", string(raw))
+	RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_status", http.MethodGet, endpoint, resp.StatusCode, "", req.Header, "", string(raw))
 	return &parsed.MFSStatusResult, nil
 }
 

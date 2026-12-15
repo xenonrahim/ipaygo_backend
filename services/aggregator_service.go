@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -108,7 +109,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 		msg := fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode)
 		log.Printf("[aggregator] create_user parse error for agent=%d: %s", user.ID, msg)
 		saveUpstreamSyncError(ctx, db, user, msg, rawStr)
-		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, string(redactedReq), rawStr)
+		RecordUpstreamLog(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, req.Header, string(redactedReq), rawStr)
 		return NewError(http.StatusBadGateway, msg)
 	}
 
@@ -119,7 +120,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 		}
 		log.Printf("[aggregator] create_user failed for agent=%d: %s", user.ID, msg)
 		saveUpstreamSyncError(ctx, db, user, msg, rawStr)
-		RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, string(redactedReq), rawStr)
+		RecordUpstreamLog(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, msg, req.Header, string(redactedReq), rawStr)
 		return NewError(http.StatusBadGateway, msg)
 	}
 
@@ -142,7 +143,7 @@ func ProvisionUpstreamAgent(ctx context.Context, db *gorm.DB, user *models.User,
 	user.UpstreamAccessKey = parsed.AccessKey
 	user.UpstreamSyncError = ""
 	user.UpstreamResponse = rawStr
-	RecordUpstreamError(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, "", string(redactedReq), rawStr)
+	RecordUpstreamLog(ctx, db, agg.Code, "create_user", http.MethodPost, endpoint, resp.StatusCode, "", req.Header, string(redactedReq), rawStr)
 	return nil
 }
 
@@ -188,8 +189,45 @@ func resolveOutboundIP() string {
 	return ip
 }
 
-// RecordUpstreamError stores a failed upstream aggregator call for admin inspection.
-func RecordUpstreamError(ctx context.Context, db *gorm.DB, aggCode, action, method, url string, httpStatus int, errMsg, reqBody, respBody string) {
+// maskHeaderSecret partially masks sensitive header values while preserving prefix/suffix for debugging.
+func maskHeaderSecret(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) <= 12 {
+		if v == "" {
+			return ""
+		}
+		return "***"
+	}
+	return v[:6] + "..." + v[len(v)-4:]
+}
+
+// formatUpstreamHeaders serializes outgoing HTTP headers as pretty JSON with access-key masked.
+func formatUpstreamHeaders(h http.Header) string {
+	if len(h) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		val := strings.Join(h.Values(k), ", ")
+		if strings.EqualFold(k, "access-key") || strings.EqualFold(k, "authorization") {
+			val = maskHeaderSecret(val)
+		}
+		out[strings.ToLower(k)] = val
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// RecordUpstreamLog stores an upstream aggregator API call (request headers/body and response) for admin inspection.
+func RecordUpstreamLog(ctx context.Context, db *gorm.DB, aggCode, action, method, url string, httpStatus int, errMsg string, reqHeaders http.Header, reqBody, respBody string) {
 	if db == nil {
 		return
 	}
@@ -208,9 +246,15 @@ func RecordUpstreamError(ctx context.Context, db *gorm.DB, aggCode, action, meth
 		HTTPStatus:     httpStatus,
 		SourceIP:       resolveOutboundIP(),
 		ErrorMessage:   errMsg,
+		RequestHeaders: formatUpstreamHeaders(reqHeaders),
 		RequestBody:    reqBody,
 		ResponseBody:   respBody,
 		CreatedAt:      time.Now(),
 	}
 	_ = db.WithContext(ctx).Create(&row).Error
+}
+
+// RecordUpstreamError stores a failed upstream aggregator call for admin inspection.
+func RecordUpstreamError(ctx context.Context, db *gorm.DB, aggCode, action, method, url string, httpStatus int, errMsg, reqBody, respBody string) {
+	RecordUpstreamLog(ctx, db, aggCode, action, method, url, httpStatus, errMsg, nil, reqBody, respBody)
 }
