@@ -362,6 +362,8 @@ func (s *MFSService) prepareUpstreamMFSRequestByID(
 	simType := "personal"
 	if strings.EqualFold(acc.AccountType, models.MFSTypeAgent) {
 		simType = "agent"
+	} else if strings.EqualFold(acc.AccountType, models.MFSTypeMerchant) {
+		simType = "merchant"
 	}
 
 	endpoint := strings.TrimRight(agg.BaseURL, "/") + pathWithQuery
