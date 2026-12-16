@@ -1266,7 +1266,7 @@ func (s *MFSService) SelectWithdrawalSIM(ctx context.Context, provider, mfsType 
 	return nil, NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+provider)
 }
 
-// SendWithdrawalOnSIM dispatches /api/gateway/cash_out on a specific Personal SIM.
+// SendWithdrawalOnSIM dispatches /api/gateway/transfer_transaction on a specific Personal SIM.
 func (s *MFSService) SendWithdrawalOnSIM(ctx context.Context, mfsAccountID int64, receiverMFSType, receiverNumber string, amount float64, reference string) (*MFSTransferResult, error) {
 	if !strings.EqualFold(strings.TrimSpace(receiverMFSType), models.MFSTypePersonal) {
 		return nil, NewError(http.StatusBadRequest, "withdrawals are only supported for personal numbers")
@@ -1274,11 +1274,13 @@ func (s *MFSService) SendWithdrawalOnSIM(ctx context.Context, mfsAccountID int64
 	res, err := s.executeUpstreamMFSPostByID(
 		ctx,
 		mfsAccountID,
-		"withdrawal_cash_out",
-		"/api/gateway/cash_out",
-		MFSCashOutRequest{
-			Amount:   amount,
-			Receiver: strings.TrimSpace(receiverNumber),
+		"withdrawal_transfer",
+		"/api/gateway/transfer_transaction",
+		MFSTransferRequest{
+			OrderID:   strings.TrimSpace(reference),
+			Amount:    amount,
+			Receiver:  strings.TrimSpace(receiverNumber),
+			Reference: "",
 		},
 	)
 	if err != nil {
