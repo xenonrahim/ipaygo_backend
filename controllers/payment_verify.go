@@ -490,6 +490,41 @@ func (pc *PaymentController) sweepPendingLiveSessions(ctx context.Context, now t
 		}
 		pc.setSessionStatus(ctx, s, sessCompleted)
 	}
+
+	var sentWithdrawals []models.BalanceTransaction
+	if err := pc.DB.WithContext(ctx).
+		Where("kind = ? AND status IN ? AND upstream_trxid <> '' AND created_at >= ?",
+			models.TxnWithdrawal, []string{models.StatusProcessing, models.StatusPending}, cutoff).
+		Order("id DESC").
+		Limit(50).
+		Find(&sentWithdrawals).Error; err == nil && len(sentWithdrawals) > 0 {
+		for _, w := range sentWithdrawals {
+			trxID := strings.TrimSpace(w.UpstreamTrxID)
+			if trxID == "" {
+				continue
+			}
+			if approvedUser, approvedTxn, appErr := models.ApproveTransaction(ctx, pc.DB, w.ID, w.UserID, "Auto-verified payout · TrxID: "+trxID); appErr == nil && approvedTxn != nil {
+				balAfter := 0.0
+				if approvedUser != nil {
+					balAfter = approvedUser.Balance
+				}
+				services.DispatchMerchantWebhook(pc.DB, approvedTxn.UserID, "withdrawal.completed", map[string]any{
+					"reference":     approvedTxn.Reference,
+					"amount":        approvedTxn.Amount,
+					"charge_amount": approvedTxn.ChargeAmount,
+					"method":        approvedTxn.Method,
+					"mfs_type":      approvedTxn.MFSType,
+					"mfs_number":    approvedTxn.MFSNumber,
+					"trx_id":        trxID,
+					"balance_after": balAfter,
+					"status":        approvedTxn.Status,
+				}, false)
+				if pc.Hub != nil {
+					pc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+				}
+			}
+		}
+	}
 }
 
 // startTrxVerification claims the TrxID and kicks off background verification.
