@@ -569,16 +569,12 @@ func (bc *BalanceController) ReverifyTransaction(c *gin.Context) {
 	}
 
 	mfs := &services.MFSService{DB: bc.DB}
-	found, err := mfs.CheckIncomingPaymentOnce(ctx, *sess.MFSAccountID, trxID, sess.Amount)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream history check failed: " + err.Error()})
-		return
-	}
+	found := mfs.CheckIncomingPaymentCachedOnly(ctx, *sess.MFSAccountID, trxID, sess.Amount)
 	if !found {
 		c.JSON(http.StatusOK, gin.H{
 			"ok":       true,
 			"verified": false,
-			"message":  "TrxID not found in upstream history yet (still processing)",
+			"message":  "TrxID not found in Panel History yet (still processing)",
 		})
 		return
 	}
@@ -593,7 +589,7 @@ func (bc *BalanceController) ReverifyTransaction(c *gin.Context) {
 			Where("id = ? AND status = ?", bt.ID, models.StatusFailed).
 			Update("status", models.StatusProcessing).Error
 	}
-	if _, _, appErr := models.ApproveTransaction(ctx, bc.DB, bt.ID, reviewerID, "Manually re-verified TrxID "+trxID+" via upstream history"); appErr != nil {
+	if _, _, appErr := models.ApproveTransaction(ctx, bc.DB, bt.ID, reviewerID, "Manually verified TrxID "+trxID+" via Panel History"); appErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "TrxID matched, but failed to approve: " + appErr.Error()})
 		return
 	}
