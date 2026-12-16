@@ -222,6 +222,49 @@ func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, pr
 	}
 }
 
+// RetryWithdrawal re-dispatches an unfinished withdrawal payout to an online Personal SIM.
+func (s *BalanceService) RetryWithdrawal(ctx context.Context, actor *models.User, txnID int64) error {
+	if actor == nil {
+		return NewError(http.StatusUnauthorized, "unauthorized")
+	}
+	bt, err := models.GetTransactionRow(ctx, s.DB, txnID)
+	if err != nil {
+		return NewError(http.StatusNotFound, "transaction not found")
+	}
+	if bt.Kind != models.TxnWithdrawal {
+		return NewError(http.StatusBadRequest, "only withdrawal transactions can be retried")
+	}
+	if bt.Status != models.StatusProcessing && bt.Status != models.StatusPending {
+		return NewError(http.StatusConflict, "only pending or processing withdrawals can be retried")
+	}
+	if strings.TrimSpace(bt.UpstreamTrxID) != "" {
+		return NewError(http.StatusConflict, "this withdrawal already has an upstream TrxID ("+bt.UpstreamTrxID+")")
+	}
+	receiver := strings.TrimSpace(bt.MFSNumber)
+	if receiver == "" {
+		return NewError(http.StatusBadRequest, "no receiver MFS number on this withdrawal")
+	}
+	sim, simErr := (&MFSService{DB: s.DB}).SelectWithdrawalSIM(ctx, bt.Method, bt.MFSType, bt.Amount)
+	if simErr != nil {
+		return simErr
+	}
+	if sim == nil {
+		return NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+bt.Method)
+	}
+	_ = models.AssignTransactionMFS(ctx, s.DB, bt.ID, sim.ID)
+	_ = s.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+		Where("id = ?", bt.ID).
+		Updates(map[string]any{
+			"status": models.StatusProcessing,
+			"note":   "Retrying upstream payout…",
+		}).Error
+	if s.Hub != nil {
+		s.Hub.Broadcast("ledger", map[string]any{"type": "txn_updated"})
+	}
+	go s.processWithdrawalPayout(bt.ID, actor.ID, sim.ID, bt.Method, bt.MFSType, receiver, bt.Amount, bt.Reference)
+	return nil
+}
+
 // -------------------------------------------------------------------------
 // Drafts
 // -------------------------------------------------------------------------

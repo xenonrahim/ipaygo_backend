@@ -180,6 +180,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.POST("/transactions/:id/reverse", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Reverse)
 			protected.PATCH("/transactions/:id/trx-id", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.UpdateTrxID)
 			protected.POST("/transactions/:id/reverify", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.ReverifyTransaction)
+			protected.POST("/transactions/:id/retry", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.RetryWithdrawal)
 
 			// Ledger reads
 			protected.GET("/users/:id/transactions", middleware.RequireAnyPermission("transactions:read", "balance:manage"), balanceCtrl.ListUserTransactions)

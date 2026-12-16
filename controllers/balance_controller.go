@@ -604,6 +604,22 @@ func (bc *BalanceController) ReverifyTransaction(c *gin.Context) {
 	})
 }
 
+func (bc *BalanceController) RetryWithdrawal(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	if err := bc.Service.RetryWithdrawal(c.Request.Context(), middleware.CurrentUser(c), id); err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":      true,
+		"message": "Withdrawal payout retry started",
+	})
+}
+
 func (bc *BalanceController) SetCreditLimit(c *gin.Context) {
 	targetID, ok := parseID(c)
 	if !ok {
