@@ -32,7 +32,42 @@ func FindPrimaryActiveAggregator(ctx context.Context, db *gorm.DB) (*models.Aggr
 		}
 		return nil, err
 	}
+	if strings.TrimSpace(agg.ChannelsJSON) != "" {
+		_ = json.Unmarshal([]byte(agg.ChannelsJSON), &agg.Channels)
+	}
 	return &agg, nil
+}
+
+// FindAggregatorForProvider returns the highest-priority active aggregator that
+// supports the given MFS provider channel (e.g. "bkash", "nagad", "rocket").
+// If provider is empty, it falls back to FindPrimaryActiveAggregator.
+func FindAggregatorForProvider(ctx context.Context, db *gorm.DB, provider string) (*models.Aggregator, error) {
+	want := strings.ToLower(strings.TrimSpace(provider))
+	if want == "" {
+		return FindPrimaryActiveAggregator(ctx, db)
+	}
+	var aggs []models.Aggregator
+	err := db.WithContext(ctx).
+		Where("active = ? AND base_url <> '' AND member_id <> '' AND api_secret <> '' AND api_key <> ''", true).
+		Order("CASE WHEN priority = 'primary' THEN 0 WHEN priority = 'backup' THEN 1 ELSE 2 END, id DESC").
+		Find(&aggs).Error
+	if err != nil {
+		return nil, err
+	}
+	for i := range aggs {
+		if strings.TrimSpace(aggs[i].ChannelsJSON) != "" {
+			_ = json.Unmarshal([]byte(aggs[i].ChannelsJSON), &aggs[i].Channels)
+		}
+		if len(aggs[i].Channels) == 0 {
+			return &aggs[i], nil
+		}
+		for _, ch := range aggs[i].Channels {
+			if strings.EqualFold(strings.TrimSpace(ch), want) {
+				return &aggs[i], nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 // ProvisionUpstreamAgent creates a matching member account on the active upstream

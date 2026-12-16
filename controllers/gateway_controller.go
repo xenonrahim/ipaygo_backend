@@ -808,6 +808,7 @@ func (gc *GatewayController) ListUpstreamHistoryEntries(c *gin.Context) {
 func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
 	var req struct {
 		MFSAccountID int64  `json:"mfs_account_id"`
+		Provider     string `json:"provider"`
 		TrxID        string `json:"trxid"`
 		Limit        int    `json:"limit"`
 	}
@@ -869,8 +870,12 @@ func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
 	}
 
 	var accounts []models.MFSAccount
-	if err := gc.DB.WithContext(ctx).
-		Where("status = ? AND is_active = ?", "approved", true).
+	accQ := gc.DB.WithContext(ctx).
+		Where("status = ? AND is_active = ?", "approved", true)
+	if prov := strings.ToLower(strings.TrimSpace(req.Provider)); prov != "" {
+		accQ = accQ.Where("LOWER(provider) = ?", prov)
+	}
+	if err := accQ.
 		Order("id ASC").
 		Limit(20).
 		Find(&accounts).Error; err != nil {

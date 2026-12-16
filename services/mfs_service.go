@@ -339,12 +339,12 @@ func (s *MFSService) prepareUpstreamMFSRequestByID(
 		return nil, nil, nil, "", NewError(http.StatusNotFound, "owner not found")
 	}
 
-	agg, err := FindPrimaryActiveAggregator(ctx, s.DB)
+	agg, err := FindAggregatorForProvider(ctx, s.DB, acc.Provider)
 	if err != nil {
 		return nil, nil, nil, "", WrapError(http.StatusInternalServerError, "failed to load upstream aggregator", err)
 	}
 	if agg == nil {
-		return nil, nil, nil, "", NewError(http.StatusUnprocessableEntity, "no active upstream aggregator configured")
+		return nil, nil, nil, "", NewError(http.StatusUnprocessableEntity, fmt.Sprintf("no active upstream aggregator supports %s", acc.Provider))
 	}
 
 	memberID := strings.TrimSpace(owner.UpstreamMemberID)
