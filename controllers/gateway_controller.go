@@ -818,10 +818,32 @@ func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	mfsSvc := &services.MFSService{DB: gc.DB}
+	trxID := strings.TrimSpace(req.TrxID)
+
+	syncAccount := func(accID int64) (*services.MFSHistoryResult, error) {
+		res, err := mfsSvc.GetHistoryByID(ctx, accID, req.Limit, trxID)
+		if trxID != "" && (err != nil || res == nil || len(res.History) == 0) {
+			// Many upstream panels reject or return "SIM not found" for ?trxid=...
+			// when the query doesn't match; fall back to fetching the latest list
+			// (which also caches all entries locally).
+			if fallback, fbErr := mfsSvc.GetHistoryByID(ctx, accID, req.Limit, ""); fbErr == nil {
+				return fallback, nil
+			}
+		}
+		return res, err
+	}
 
 	if req.MFSAccountID > 0 {
-		res, err := mfsSvc.GetHistoryByID(ctx, req.MFSAccountID, req.Limit, strings.TrimSpace(req.TrxID))
+		res, err := syncAccount(req.MFSAccountID)
 		if err != nil {
+			if trxID != "" {
+				var localCount int64
+				if cErr := gc.DB.WithContext(ctx).Model(&models.UpstreamHistoryEntry{}).
+					Where("UPPER(txn_id) = UPPER(?)", trxID).Count(&localCount).Error; cErr == nil && localCount > 0 {
+					c.JSON(http.StatusOK, gin.H{"ok": true, "synced_count": localCount, "accounts_synced": 0, "cached": true})
+					return
+				}
+			}
 			status, msg := services.HTTPStatusAndMessage(err)
 			c.JSON(status, gin.H{"error": msg})
 			return
@@ -843,12 +865,16 @@ func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load MFS accounts"})
 		return
 	}
+	if len(accounts) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "no active approved SIMs found"})
+		return
+	}
 
 	syncedCount := 0
 	accountsSynced := 0
 	var lastErr error
 	for _, acc := range accounts {
-		res, err := mfsSvc.GetHistoryByID(ctx, acc.ID, req.Limit, strings.TrimSpace(req.TrxID))
+		res, err := syncAccount(acc.ID)
 		if err != nil {
 			lastErr = err
 			continue
@@ -859,6 +885,15 @@ func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
 		}
 	}
 	if accountsSynced == 0 && lastErr != nil {
+		// If the TrxID is already in our local cache, return success so search can show it.
+		if trxID != "" {
+			var localCount int64
+			if err := gc.DB.WithContext(ctx).Model(&models.UpstreamHistoryEntry{}).
+				Where("UPPER(txn_id) = UPPER(?)", trxID).Count(&localCount).Error; err == nil && localCount > 0 {
+				c.JSON(http.StatusOK, gin.H{"ok": true, "synced_count": localCount, "accounts_synced": 0, "cached": true})
+				return
+			}
+		}
 		status, msg := services.HTTPStatusAndMessage(lastErr)
 		c.JSON(status, gin.H{"error": msg})
 		return

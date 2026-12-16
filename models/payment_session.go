@@ -35,6 +35,8 @@ type PaymentSession struct {
 	TrxID         string     `gorm:"column:trx_id;size:64;not null;default:''" json:"trx_id"`
 	Status        string     `gorm:"size:24;not null;default:'initiated'" json:"status"`
 	ClientIP      string     `gorm:"column:client_ip;size:64;not null;default:''" json:"client_ip"`
+	ClientCountry string     `gorm:"column:client_country;size:64;not null;default:''" json:"client_country"`
+	UserAgent     string     `gorm:"column:user_agent;size:255;not null;default:''" json:"user_agent"`
 	ExpiresAt     *time.Time `gorm:"column:expires_at;index" json:"expires_at,omitempty"`
 	// default:false matters: GORM skips zero-value fields on Create and lets the
 	// column default apply, so default:true silently stored every live

@@ -30,6 +30,8 @@ type SandboxPaymentSession struct {
 	TrxID         string     `gorm:"column:trx_id;size:64;not null;default:''" json:"trx_id"`
 	Status        string     `gorm:"size:24;not null;default:'initiated'" json:"status"`
 	ClientIP      string     `gorm:"column:client_ip;size:64;not null;default:''" json:"client_ip"`
+	ClientCountry string     `gorm:"column:client_country;size:64;not null;default:''" json:"client_country"`
+	UserAgent     string     `gorm:"column:user_agent;size:255;not null;default:''" json:"user_agent"`
 	ExpiresAt     *time.Time `gorm:"column:expires_at;index" json:"expires_at,omitempty"`
 	TestMode      bool       `gorm:"column:test_mode;not null;default:true" json:"test_mode"`
 	CreatedAt     time.Time  `gorm:"index" json:"created_at"`
@@ -60,6 +62,8 @@ func (s SandboxPaymentSession) ToPaymentSession() PaymentSession {
 		TrxID:         s.TrxID,
 		Status:        s.Status,
 		ClientIP:      s.ClientIP,
+		ClientCountry: s.ClientCountry,
+		UserAgent:     s.UserAgent,
 		ExpiresAt:     s.ExpiresAt,
 		TestMode:      true,
 		CreatedAt:     s.CreatedAt,
@@ -89,6 +93,8 @@ func SandboxPaymentSessionFromSession(s PaymentSession) SandboxPaymentSession {
 		TrxID:         s.TrxID,
 		Status:        s.Status,
 		ClientIP:      s.ClientIP,
+		ClientCountry: s.ClientCountry,
+		UserAgent:     s.UserAgent,
 		ExpiresAt:     s.ExpiresAt,
 		TestMode:      true,
 		CreatedAt:     s.CreatedAt,

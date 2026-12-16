@@ -156,6 +156,16 @@ func (s *AuthService) Impersonate(ctx context.Context, actor *models.User, targe
 	return s.buildSession(ctx, target)
 }
 
+func (s *AuthService) RefreshSession(ctx context.Context, actor *models.User) (*AuthSession, error) {
+	if actor == nil {
+		return nil, NewError(http.StatusUnauthorized, "unauthorized")
+	}
+	if !actor.IsActive {
+		return nil, NewError(http.StatusForbidden, "account is inactive")
+	}
+	return s.buildSession(ctx, actor)
+}
+
 func (s *AuthService) UpdateProfile(ctx context.Context, actor *models.User, name, avatarURL, redirectURL, successURL *string) (*models.User, error) {
 	if actor == nil {
 		return nil, NewError(http.StatusUnauthorized, "unauthorized")

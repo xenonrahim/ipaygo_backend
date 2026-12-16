@@ -488,13 +488,15 @@ func (s *MFSService) GetHistory(ctx context.Context, actor *models.User, perms [
 }
 
 // ErrUpstreamRateLimited is returned when the upstream MFS provider is in a rate-limit cooldown.
-var ErrUpstreamRateLimited = errors.New("upstream rate limited; cooling down")
+var ErrUpstreamRateLimited = NewError(http.StatusTooManyRequests, "upstream rate limited; cooling down (try again in 2 minutes)")
 
 var (
-	historyLimiterMu      sync.Mutex
-	historyRateLimitUntil = map[int64]time.Time{}
-	historyFullListLastAt = map[int64]time.Time{}
-	historySweepLastAt    = map[string]time.Time{}
+	historyLimiterMu        sync.Mutex
+	historyRateLimitUntil   = map[int64]time.Time{}
+	historyRateLimitStrikes = map[int64]int{}
+	historyLastCallAt       = map[int64]time.Time{}
+	historyFullListLastAt   = map[int64]time.Time{}
+	historySweepLastAt      = map[string]time.Time{}
 )
 
 func isHistoryRateLimited(mfsAccountID int64) bool {
@@ -511,6 +513,56 @@ func setHistoryRateLimited(mfsAccountID int64, d time.Duration) {
 	historyLimiterMu.Lock()
 	defer historyLimiterMu.Unlock()
 	historyRateLimitUntil[mfsAccountID] = time.Now().Add(d)
+}
+
+func setHistoryRateLimitedWithBackoff(mfsAccountID int64) {
+	if mfsAccountID <= 0 {
+		return
+	}
+	backoffs := []time.Duration{2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 15 * time.Minute}
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	strikes := historyRateLimitStrikes[mfsAccountID]
+	idx := strikes
+	if idx >= len(backoffs) {
+		idx = len(backoffs) - 1
+	}
+	historyRateLimitStrikes[mfsAccountID] = strikes + 1
+	historyRateLimitUntil[mfsAccountID] = time.Now().Add(backoffs[idx])
+}
+
+func resetHistoryRateLimit(mfsAccountID int64) {
+	if mfsAccountID <= 0 {
+		return
+	}
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	delete(historyRateLimitStrikes, mfsAccountID)
+	delete(historyRateLimitUntil, mfsAccountID)
+}
+
+func recordHistoryCall(mfsAccountID int64) {
+	if mfsAccountID <= 0 {
+		return
+	}
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	historyLastCallAt[mfsAccountID] = time.Now()
+}
+
+func canCallHistoryUpstream(mfsAccountID int64, minSpacing time.Duration) bool {
+	if mfsAccountID <= 0 {
+		return false
+	}
+	historyLimiterMu.Lock()
+	defer historyLimiterMu.Unlock()
+	if until, ok := historyRateLimitUntil[mfsAccountID]; ok && time.Now().Before(until) {
+		return false
+	}
+	if last, ok := historyLastCallAt[mfsAccountID]; ok && time.Since(last) < minSpacing {
+		return false
+	}
+	return true
 }
 
 func canFetchFullHistoryList(mfsAccountID int64, cooldown time.Duration) bool {
@@ -567,7 +619,7 @@ func (s *MFSService) GetHistoryByID(ctx context.Context, id int64, limit int, tr
 }
 
 func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, mfsAccountID int64, agg *models.Aggregator, req *http.Request, endpoint string) (*MFSHistoryResult, error) {
-
+	recordHistoryCall(mfsAccountID)
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -591,7 +643,9 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, mfsAccountID int6
 			msg = fmt.Sprintf("upstream rejected history check (HTTP %d)", resp.StatusCode)
 		}
 		if strings.Contains(strings.ToUpper(msg), "TOO_MANY_API_CALLS") || strings.Contains(strings.ToLower(msg), "rate limit") {
-			setHistoryRateLimited(mfsAccountID, 2*time.Minute)
+			setHistoryRateLimitedWithBackoff(mfsAccountID)
+		} else if resp.StatusCode == http.StatusNotFound {
+			setHistoryRateLimited(mfsAccountID, 30*time.Minute)
 		}
 		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, msg, req.Header, "", string(raw))
 		status := http.StatusBadGateway
@@ -600,6 +654,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, mfsAccountID int6
 		}
 		return nil, NewError(status, msg)
 	}
+	resetHistoryRateLimit(mfsAccountID)
 
 	if parsed.Txn != nil && strings.TrimSpace(parsed.Txn.TxnID) != "" && len(parsed.History) == 0 {
 		parsed.History = []MFSHistoryItem{*parsed.Txn}
@@ -1114,31 +1169,24 @@ func (s *MFSService) getCachedSIMState(ctx context.Context, simID int64, needBal
 	mu := lk.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
-	st, had, usable := fresh()
+	st, _, usable := fresh()
 	if usable {
 		return st, st.Active
 	}
 
-	statusRes, err := s.checkUpstreamStatusByID(ctx, simID)
-	if err != nil || statusRes == nil {
+	balRes, err := s.checkUpstreamBalanceByID(ctx, simID)
+	if err != nil || balRes == nil || !balRes.Success {
 		simCacheMu.Lock()
 		simCache[simID] = cachedSIMState{CheckedAt: time.Now()}
 		simCacheMu.Unlock()
 		return cachedSIMState{}, false
 	}
 	next := cachedSIMState{
-		Active:    statusRes.Active,
-		Ready:     statusRes.Ready,
-		CheckedAt: time.Now(),
-	}
-	if needBalance && next.Active {
-		if balRes, balErr := s.checkUpstreamBalanceByID(ctx, simID); balErr == nil && balRes != nil {
-			next.Balance = balRes.Balance
-			next.HasBalance = true
-		}
-	} else if had && st.HasBalance {
-		next.Balance = st.Balance
-		next.HasBalance = true
+		Active:     true,
+		Ready:      true,
+		Balance:    balRes.Balance,
+		HasBalance: true,
+		CheckedAt:  time.Now(),
 	}
 
 	simCacheMu.Lock()
@@ -1398,41 +1446,37 @@ func (s *MFSService) CheckIncomingPaymentOnce(ctx context.Context, mfsAccountID 
 	return false, err
 }
 
-// VerifyIncomingPayment checks the upstream aggregator history of the receiving SIM
-// for a customer payment with this TrxID and amount. It returns found=true only on an
-// exact TrxID match with the same amount that is not an outgoing entry. When every
-// attempt failed to reach the upstream, the last upstream error is returned so the
-// caller can send the payment to manual review instead of rejecting it.
-func (s *MFSService) VerifyIncomingPayment(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64) (bool, error) {
+// VerifyIncomingPayment checks the local cached upstream history first, then waits
+// verifyDelay (configured in System Settings) before making at most one targeted
+// upstream lookup if the SIM's per-minute rate budget allows. If not yet found or
+// rate-limited, the background panel history syncer completes it on the next cycle.
+func (s *MFSService) VerifyIncomingPayment(ctx context.Context, mfsAccountID int64, trxID string, expectedAmount float64, verifyDelay time.Duration) (bool, error) {
 	wantTrx := strings.TrimSpace(trxID)
 	if wantTrx == "" {
 		return false, nil
 	}
-	var lastErr error
-	reached := false
-	for attempt := 0; attempt < 5; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return false, ctx.Err()
-			case <-time.After(3 * time.Second):
-			}
+	if s.findHistoryEntryInCache(ctx, mfsAccountID, wantTrx, expectedAmount, true) {
+		return true, nil
+	}
+	if verifyDelay > 0 {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(verifyDelay):
 		}
-		found, err := s.CheckIncomingPaymentOnce(ctx, mfsAccountID, wantTrx, expectedAmount)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		reached = true
-		if found {
+		if s.findHistoryEntryInCache(ctx, mfsAccountID, wantTrx, expectedAmount, true) {
 			return true, nil
 		}
 	}
-	if !reached {
-		if lastErr == nil {
-			lastErr = errors.New("upstream history unavailable")
-		}
-		return false, lastErr
+	if !canCallHistoryUpstream(mfsAccountID, 35*time.Second) {
+		return false, nil
+	}
+	hist, err := s.GetHistoryByID(ctx, mfsAccountID, 25, wantTrx)
+	if err != nil {
+		return false, err
+	}
+	if hist != nil && matchHistoryItems(hist.History, wantTrx, expectedAmount, true) {
+		return true, nil
 	}
 	return false, nil
 }

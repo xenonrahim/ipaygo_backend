@@ -135,6 +135,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		protected.Use(middleware.AuthRequired(cfg, db))
 		{
 			protected.GET("/auth/me", authCtrl.Me)
+			protected.POST("/auth/refresh", authCtrl.Refresh)
 			protected.GET("/auth/my-charges", chargeCtrl.ListMyEffectiveCharges)
 			protected.PATCH("/auth/profile", authCtrl.UpdateProfile)
 			protected.POST("/auth/change-password", authCtrl.ChangePassword)
@@ -175,6 +176,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			// Review actions (admin)
 			protected.POST("/transactions/:id/approve", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Approve)
 			protected.POST("/transactions/:id/reject", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Reject)
+			protected.POST("/transactions/bulk-reject", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.BulkReject)
 			protected.POST("/transactions/:id/reverse", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.Reverse)
 			protected.PATCH("/transactions/:id/trx-id", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.UpdateTrxID)
 			protected.POST("/transactions/:id/reverify", middleware.RequireAnyPermission("transactions:approve"), balanceCtrl.ReverifyTransaction)
@@ -182,6 +184,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			// Ledger reads
 			protected.GET("/users/:id/transactions", middleware.RequireAnyPermission("transactions:read", "balance:manage"), balanceCtrl.ListUserTransactions)
 			protected.GET("/transactions", middleware.RequireAnyPermission("transactions:read"), balanceCtrl.ListTransactions)
+			protected.GET("/transactions/:id/details", middleware.RequireAnyPermission("transactions:read"), balanceCtrl.GetTransactionDetails)
 
 			// MFS cash points (agent/partner mobile-money numbers) & provider settings
 			protected.GET("/mfs/providers", mfsCtrl.ListProviders)

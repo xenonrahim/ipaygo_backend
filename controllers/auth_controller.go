@@ -183,6 +183,19 @@ func (ac *AuthController) Me(c *gin.Context) {
 	})
 }
 
+// Refresh issues a fresh 1-hour session JWT for an active authenticated user
+// so open browser sessions stay alive while closed ones expire after 1 hour.
+func (ac *AuthController) Refresh(c *gin.Context) {
+	session, err := ac.Service.RefreshSession(c.Request.Context(), middleware.CurrentUser(c))
+	if err != nil {
+		status, msg := services.HTTPStatusAndMessage(err)
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+
+	c.JSON(http.StatusOK, session)
+}
+
 // Impersonate lets an admin obtain a session token for another user, so they
 // can enter any panel directly from the admin console ("Login as").
 func (ac *AuthController) Impersonate(c *gin.Context) {

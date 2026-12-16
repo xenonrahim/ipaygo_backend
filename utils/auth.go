@@ -25,6 +25,10 @@ func CheckPassword(hash, password string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
+// SessionTokenTTL is the lifetime of a session JWT when not refreshed by an
+// open browser tab.
+const SessionTokenTTL = time.Hour
+
 func GenerateToken(secret string, userID int64, email, role string, tokenVersion int64) (string, error) {
 	claims := Claims{
 		UserID:       userID,
@@ -32,7 +36,7 @@ func GenerateToken(secret string, userID int64, email, role string, tokenVersion
 		Role:         role,
 		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(7 * 24 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(SessionTokenTTL)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}

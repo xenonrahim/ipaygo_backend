@@ -369,6 +369,68 @@ func (bc *BalanceController) Reject(c *gin.Context) {
 	bc.respond(c, user, txn, err)
 }
 
+type bulkRejectRequest struct {
+	IDs    []int64 `json:"ids" binding:"required"`
+	Reason string  `json:"reason"`
+	Note   string  `json:"note"`
+}
+
+func (bc *BalanceController) BulkReject(c *gin.Context) {
+	var req bulkRejectRequest
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ids array is required"})
+		return
+	}
+	if len(req.IDs) > 200 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "cannot reject more than 200 transactions at once"})
+		return
+	}
+
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = strings.TrimSpace(req.Note)
+	}
+	reviewer := middleware.CurrentUser(c)
+	ctx := c.Request.Context()
+
+	seen := make(map[int64]bool, len(req.IDs))
+	rejected := 0
+	skipped := 0
+	for _, id := range req.IDs {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		_, txn, err := bc.Service.RejectTransaction(ctx, reviewer, id, reason)
+		if err != nil {
+			skipped++
+			continue
+		}
+		rejected++
+		bc.syncPaymentSession(ctx, id, "failed")
+		if txn != nil {
+			kindLabel := "Deposit"
+			if txn.Kind == models.TxnWithdrawal {
+				kindLabel = "Withdrawal"
+			}
+			msg := fmt.Sprintf("%s · ৳%.0f rejected", txn.Reference, txn.Amount)
+			if reason != "" {
+				msg += ": " + reason
+			}
+			tid := txn.ID
+			models.NotifyUser(ctx, bc.DB, txn.UserID, fmt.Sprintf("%s Rejected", kindLabel), msg, "danger", "/transactions", &tid)
+		}
+	}
+	if rejected > 0 && bc.Hub != nil {
+		bc.Hub.Broadcast("ledger", gin.H{"type": "txn_updated"})
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":       true,
+		"rejected": rejected,
+		"skipped":  skipped,
+	})
+}
+
 func (bc *BalanceController) Reverse(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
@@ -479,8 +541,8 @@ func (bc *BalanceController) ReverifyTransaction(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "transaction not found"})
 		return
 	}
-	if bt.Status != models.StatusProcessing {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "only processing transactions can be re-verified"})
+	if bt.Status != models.StatusProcessing && bt.Status != models.StatusPending && bt.Status != models.StatusFailed {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "only pending, processing, or rejected transactions can be verified"})
 		return
 	}
 
@@ -525,6 +587,11 @@ func (bc *BalanceController) ReverifyTransaction(c *gin.Context) {
 	reviewerID := int64(0)
 	if actor != nil {
 		reviewerID = actor.ID
+	}
+	if bt.Status == models.StatusFailed {
+		_ = bc.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+			Where("id = ? AND status = ?", bt.ID, models.StatusFailed).
+			Update("status", models.StatusProcessing).Error
 	}
 	if _, _, appErr := models.ApproveTransaction(ctx, bc.DB, bt.ID, reviewerID, "Manually re-verified TrxID "+trxID+" via upstream history"); appErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "TrxID matched, but failed to approve: " + appErr.Error()})
@@ -583,6 +650,19 @@ func (bc *BalanceController) ListTransactions(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, page)
+}
+
+func (bc *BalanceController) GetTransactionDetails(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	details, err := bc.Service.GetTransactionDetails(c.Request.Context(), middleware.CurrentUser(c), middleware.CurrentPermissions(c), id)
+	if err != nil {
+		bc.fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, details)
 }
 
 // txnFilterFromQuery reads the ledger filters off the query string. status and

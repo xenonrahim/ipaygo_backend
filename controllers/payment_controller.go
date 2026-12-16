@@ -41,6 +41,17 @@ type initiatePaymentReq struct {
 	Draft          bool    `json:"draft"`
 }
 
+func extractUserAgent(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	ua := strings.TrimSpace(c.Request.UserAgent())
+	if len(ua) > 255 {
+		return ua[:255]
+	}
+	return ua
+}
+
 func resolvePaymentExpiry(timeoutSeconds int, now time.Time) time.Time {
 	if timeoutSeconds <= 0 {
 		return now.Add(models.DefaultPaymentTimeout)
@@ -290,6 +301,8 @@ func (pc *PaymentController) Initiate(c *gin.Context) {
 		SuccessURL:    successURL,
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
+		ClientCountry: utils.ExtractClientCountry(c),
+		UserAgent:     extractUserAgent(c),
 		ExpiresAt:     &expiresAt,
 		TestMode:      testMode,
 		CreatedAt:     now,
@@ -446,6 +459,8 @@ func (pc *PaymentController) DemoInitiate(c *gin.Context) {
 		SuccessURL:    successURL,
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
+		ClientCountry: utils.ExtractClientCountry(c),
+		UserAgent:     extractUserAgent(c),
 		ExpiresAt:     &expiresAt,
 		TestMode:      testMode,
 		CreatedAt:     now,
@@ -1078,6 +1093,8 @@ func (pc *PaymentController) H2HInitiate(c *gin.Context) {
 		SuccessURL:    successURL,
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
+		ClientCountry: utils.ExtractClientCountry(c),
+		UserAgent:     extractUserAgent(c),
 		ExpiresAt:     &expiresAt,
 		TestMode:      keyMode == "sandbox",
 		CreatedAt:     now,
@@ -1307,6 +1324,8 @@ func (pc *PaymentController) H2HCreateCheckoutLink(c *gin.Context) {
 		SuccessURL:    successURL,
 		Status:        "initiated",
 		ClientIP:      middleware.ExtractClientIP(c),
+		ClientCountry: utils.ExtractClientCountry(c),
+		UserAgent:     extractUserAgent(c),
 		ExpiresAt:     &expiresAt,
 		TestMode:      isSandbox,
 		CreatedAt:     now,

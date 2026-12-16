@@ -253,4 +253,35 @@ func init() {
 			return tx.Exec("DROP INDEX IF EXISTS idx_mfs_num_prov_type").Error
 		},
 	})
+
+	Register(Migration{
+		Version: "20261216_001",
+		Name:    "add_client_country_and_ua_to_payment_sessions",
+		Up: func(tx *gorm.DB) error {
+			for _, col := range []string{"client_country", "user_agent"} {
+				if !tx.Migrator().HasColumn(&models.PaymentSession{}, col) {
+					if err := tx.Migrator().AddColumn(&models.PaymentSession{}, col); err != nil {
+						return err
+					}
+				}
+				if !tx.Migrator().HasColumn(&models.SandboxPaymentSession{}, col) {
+					if err := tx.Migrator().AddColumn(&models.SandboxPaymentSession{}, col); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			for _, col := range []string{"client_country", "user_agent"} {
+				if tx.Migrator().HasColumn(&models.PaymentSession{}, col) {
+					_ = tx.Migrator().DropColumn(&models.PaymentSession{}, col)
+				}
+				if tx.Migrator().HasColumn(&models.SandboxPaymentSession{}, col) {
+					_ = tx.Migrator().DropColumn(&models.SandboxPaymentSession{}, col)
+				}
+			}
+			return nil
+		},
+	})
 }

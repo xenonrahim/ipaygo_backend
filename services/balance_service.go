@@ -531,6 +531,62 @@ func (s *BalanceService) ListTransactions(ctx context.Context, actor *models.Use
 	return s.page(ctx, filter)
 }
 
+type TransactionDetails struct {
+	Transaction *models.TransactionView `json:"transaction"`
+	Session     *models.PaymentSession  `json:"session,omitempty"`
+	Geo         *utils.IPGeoInfo        `json:"geo,omitempty"`
+}
+
+func (s *BalanceService) GetTransactionDetails(ctx context.Context, actor *models.User, perms []string, txnID int64) (*TransactionDetails, error) {
+	txn, err := models.FindTransactionViewByID(ctx, s.DB, txnID)
+	if err != nil {
+		return nil, WrapError(http.StatusInternalServerError, "failed to load transaction", err)
+	}
+	if txn == nil {
+		return nil, NewError(http.StatusNotFound, "transaction not found")
+	}
+	if !isReviewer(perms) {
+		visible, visErr := s.visibleAccountIDs(ctx, actor)
+		if visErr != nil {
+			return nil, visErr
+		}
+		if !slices.Contains(visible, txn.UserID) {
+			return nil, NewError(http.StatusForbidden, "you can only view your own transactions")
+		}
+		if txn.Status == models.StatusDraft && (txn.CreatedBy == nil || *txn.CreatedBy != actor.ID) {
+			return nil, NewError(http.StatusForbidden, "draft is private to its creator")
+		}
+	}
+
+	var sess models.PaymentSession
+	sessErr := s.DB.WithContext(ctx).Where("transaction_id = ?", txn.ID).Order("id DESC").First(&sess).Error
+	if sessErr != nil && txn.MirrorOf != nil {
+		sessErr = s.DB.WithContext(ctx).Where("transaction_id = ?", *txn.MirrorOf).Order("id DESC").First(&sess).Error
+	}
+	details := &TransactionDetails{Transaction: txn}
+	if sessErr == nil && sess.ID > 0 {
+		var geo *utils.IPGeoInfo
+		if strings.TrimSpace(sess.ClientIP) != "" {
+			geo = utils.LookupIPGeo(ctx, sess.ClientIP)
+			if geo != nil && sess.ClientCountry == "" && geo.CountryCode != "" {
+				sess.ClientCountry = geo.CountryCode
+				_ = s.DB.WithContext(ctx).Model(&models.PaymentSession{}).
+					Where("id = ? AND client_country = ''", sess.ID).
+					Update("client_country", geo.CountryCode).Error
+			}
+		}
+		if geo == nil && (sess.ClientIP != "" || sess.ClientCountry != "") {
+			geo = &utils.IPGeoInfo{
+				IP:          sess.ClientIP,
+				CountryCode: sess.ClientCountry,
+			}
+		}
+		details.Session = &sess
+		details.Geo = geo
+	}
+	return details, nil
+}
+
 func (s *BalanceService) page(ctx context.Context, filter models.TxnFilter) (*TransactionPage, error) {
 	rows, err := models.ListTransactions(ctx, s.DB, filter)
 	if err != nil {

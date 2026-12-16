@@ -123,7 +123,12 @@ func trxClaimHTTPStatus(err error) int {
 //     sweepPendingLiveSessions continues polling /api/gateway/history and
 //     admins are notified. It is only marked "failed" if an admin rejects it.
 func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	_, verifyDelay := LoadHistorySyncSettings(context.Background(), pc.DB)
+	timeout := verifyDelay + 45*time.Second
+	if timeout < 2*time.Minute {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	if s.TestMode {
@@ -134,6 +139,16 @@ func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
 			return
 		}
 		if upperTrx == "TRXSUCCESS" || strings.Contains(upperTrx, "SUCCESS") {
+			if s.MerchantID > 0 && s.Amount > 0 {
+				_ = pc.DB.WithContext(ctx).Model(&models.User{}).
+					Where("id = ?", s.MerchantID).
+					Update("sandbox_balance", gorm.Expr("sandbox_balance + ?", s.Amount)).Error
+			}
+			pc.setSessionStatus(ctx, s, sessCompleted)
+			return
+		}
+		mfs := &services.MFSService{DB: pc.DB}
+		if mfs.CheckIncomingPaymentCachedOnly(ctx, 0, s.TrxID, s.Amount) {
 			if s.MerchantID > 0 && s.Amount > 0 {
 				_ = pc.DB.WithContext(ctx).Model(&models.User{}).
 					Where("id = ?", s.MerchantID).
@@ -153,7 +168,7 @@ func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
 	}
 
 	mfs := &services.MFSService{DB: pc.DB}
-	found, upstreamErr := mfs.VerifyIncomingPayment(ctx, *s.MFSAccountID, s.TrxID, s.Amount)
+	found, upstreamErr := mfs.VerifyIncomingPayment(ctx, *s.MFSAccountID, s.TrxID, s.Amount, verifyDelay)
 	if !found {
 		if upstreamErr != nil {
 			pc.flagForManualReview(ctx, s, "upstream verification failed: "+upstreamErr.Error())
@@ -310,8 +325,10 @@ func (pc *PaymentController) expireIfTimedOut(ctx context.Context, sess *models.
 }
 
 // StartExpirySweeper periodically marks timed-out checkout sessions as pending
-// even if the customer closed the browser tab before the countdown finished.
+// even if the customer closed the browser tab before the countdown finished,
+// and starts the 1-minute panel history syncer.
 func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
+	pc.startPanelHistorySyncer(ctx)
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -350,9 +367,63 @@ func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
 	}()
 }
 
+// startPanelHistorySyncer syncs the latest 50 transactions from the upstream
+// aggregator panel on the configured System Settings interval for all active
+// approved SIMs and stores them in upstream_history_entries so both live and
+// demo deposits can verify immediately against local cached panel history.
+func (pc *PaymentController) startPanelHistorySyncer(ctx context.Context) {
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+		pc.syncAllActivePanelHistory(ctx)
+		lastSyncAt := time.Now()
+
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				interval, _ := LoadHistorySyncSettings(ctx, pc.DB)
+				if now.Sub(lastSyncAt) >= interval {
+					pc.syncAllActivePanelHistory(ctx)
+					lastSyncAt = time.Now()
+				}
+			}
+		}
+	}()
+}
+
+func (pc *PaymentController) syncAllActivePanelHistory(ctx context.Context) {
+	syncCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	var accounts []models.MFSAccount
+	if err := pc.DB.WithContext(syncCtx).
+		Where("status = ? AND is_active = ?", models.MFSStatusApproved, true).
+		Order("id ASC").
+		Limit(20).
+		Find(&accounts).Error; err != nil || len(accounts) == 0 {
+		return
+	}
+
+	mfs := &services.MFSService{DB: pc.DB}
+	for _, acc := range accounts {
+		if syncCtx.Err() != nil {
+			return
+		}
+		_, _ = mfs.GetHistoryByID(syncCtx, acc.ID, 50, "")
+	}
+	pc.sweepPendingLiveSessions(syncCtx, time.Now())
+}
+
 // sweepPendingLiveSessions checks pending/verifying live sessions that already have
-// a TrxID against the upstream aggregator's /api/gateway/history?trxid=...&limit=25
-// endpoint and auto-completes them as soon as a matching incoming payment appears.
+// a TrxID against the local upstream_history_entries cache (populated by
+// startPanelHistorySyncer) and auto-completes them without extra upstream API calls.
 func (pc *PaymentController) sweepPendingLiveSessions(ctx context.Context, now time.Time) {
 	var pending []models.PaymentSession
 	cutoff := now.Add(-24 * time.Hour)
@@ -377,16 +448,8 @@ func (pc *PaymentController) sweepPendingLiveSessions(ctx context.Context, now t
 		if s.MFSAccountID == nil || *s.MFSAccountID <= 0 {
 			continue
 		}
-		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		found := mfs.CheckIncomingPaymentCachedOnly(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
-		if !found && mfs.ShouldPollHistoryUpstream(*s.MFSAccountID, s.TrxID, 60*time.Second) {
-			var err error
-			found, err = mfs.CheckIncomingPaymentOnce(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
-			if err != nil {
-				cancel()
-				continue
-			}
-		}
 		cancel()
 		if !found {
 			continue

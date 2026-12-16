@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"backend/models"
 
@@ -15,7 +16,7 @@ type EnvironmentController struct {
 	DB *gorm.DB
 }
 
-const defaultEnvironmentJSON = `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all","h2hEnabled":true,"senderNumberPopup":true,"requireAggregatorOnline":true,"trxEditEnabled":true,"trxEditDelayMinutes":10}`
+const defaultEnvironmentJSON = `{"maintenance":false,"testMode":true,"gatewayAllMethods":true,"gatewayDirectMethod":true,"gatewayOptionMode":"all","h2hEnabled":true,"senderNumberPopup":true,"requireAggregatorOnline":true,"trxEditEnabled":true,"trxEditDelayMinutes":10,"panelHistorySyncIntervalSeconds":60,"trxVerifyDelaySeconds":10}`
 
 func applyEnvironmentDefaults(obj map[string]any) {
 	if obj == nil {
@@ -29,6 +30,12 @@ func applyEnvironmentDefaults(obj map[string]any) {
 	}
 	if _, ok := obj["trxEditDelayMinutes"]; !ok {
 		obj["trxEditDelayMinutes"] = 10
+	}
+	if _, ok := obj["panelHistorySyncIntervalSeconds"]; !ok {
+		obj["panelHistorySyncIntervalSeconds"] = 60
+	}
+	if _, ok := obj["trxVerifyDelaySeconds"]; !ok {
+		obj["trxVerifyDelaySeconds"] = 10
 	}
 }
 
@@ -61,6 +68,46 @@ func LoadTrxEditSettings(ctx context.Context, db *gorm.DB) (bool, int) {
 		delayMinutes = d
 	}
 	return enabled, delayMinutes
+}
+
+// LoadHistorySyncSettings reads the background panel-history sync interval and the
+// per-submission TrxID verification delay from platform settings (no .env needed).
+func LoadHistorySyncSettings(ctx context.Context, db *gorm.DB) (syncInterval time.Duration, verifyDelay time.Duration) {
+	syncInterval = 60 * time.Second
+	verifyDelay = 10 * time.Second
+	if db == nil {
+		return syncInterval, verifyDelay
+	}
+	raw, err := models.GetPlatformSetting(ctx, db, "environment", defaultEnvironmentJSON)
+	if err != nil {
+		return syncInterval, verifyDelay
+	}
+	var obj struct {
+		PanelHistorySyncIntervalSeconds *float64 `json:"panelHistorySyncIntervalSeconds"`
+		TrxVerifyDelaySeconds           *float64 `json:"trxVerifyDelaySeconds"`
+	}
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return syncInterval, verifyDelay
+	}
+	if obj.PanelHistorySyncIntervalSeconds != nil {
+		secs := int(*obj.PanelHistorySyncIntervalSeconds)
+		if secs < 15 {
+			secs = 15
+		} else if secs > 3600 {
+			secs = 3600
+		}
+		syncInterval = time.Duration(secs) * time.Second
+	}
+	if obj.TrxVerifyDelaySeconds != nil {
+		secs := int(*obj.TrxVerifyDelaySeconds)
+		if secs < 0 {
+			secs = 0
+		} else if secs > 120 {
+			secs = 120
+		}
+		verifyDelay = time.Duration(secs) * time.Second
+	}
+	return syncInterval, verifyDelay
 }
 
 func (ec *EnvironmentController) GetEnvironment(c *gin.Context) {

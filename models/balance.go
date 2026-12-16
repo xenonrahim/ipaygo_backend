@@ -1274,6 +1274,18 @@ func ListTransactions(ctx context.Context, db *gorm.DB, f TxnFilter) ([]Transact
 	return out, nil
 }
 
+func FindTransactionViewByID(ctx context.Context, db *gorm.DB, id int64) (*TransactionView, error) {
+	var out TransactionView
+	res := viewQuery(ctx, db).Where("t.id = ?", id).Limit(1).Scan(&out)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, nil
+	}
+	return &out, nil
+}
+
 // cacheKey identifies a filter's matching set (paging excluded).
 func (f TxnFilter) cacheKey() string {
 	p := func(v *int64) string {
