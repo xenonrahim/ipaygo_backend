@@ -347,13 +347,11 @@ func (s *MFSService) prepareUpstreamMFSRequestByID(
 		return nil, nil, nil, "", NewError(http.StatusUnprocessableEntity, fmt.Sprintf("no active upstream aggregator supports %s", acc.Provider))
 	}
 
-	memberID := strings.TrimSpace(agg.MemberID)
-	if memberID == "" {
-		memberID = strings.TrimSpace(owner.UpstreamMemberID)
-	}
+	memberID := strings.TrimSpace(owner.UpstreamMemberID)
 	accessKey := strings.TrimSpace(owner.UpstreamAccessKey)
 	publicKey := strings.TrimSpace(owner.UpstreamPublicKey)
-	if accessKey == "" || publicKey == "" {
+	if memberID == "" || accessKey == "" || publicKey == "" {
+		memberID = strings.TrimSpace(agg.MemberID)
 		accessKey = strings.TrimSpace(agg.APISecret)
 		publicKey = strings.TrimSpace(agg.APIKey)
 	}
