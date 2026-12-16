@@ -285,12 +285,67 @@ func PruneOldUpstreamLogs(ctx context.Context, db *gorm.DB, force bool) {
 	_ = db.WithContext(ctx).Where("created_at < ?", cutoff).Delete(&models.UpstreamErrorLog{}).Error
 }
 
-// RecordUpstreamLog stores an upstream aggregator API call (request headers/body and response) for admin inspection.
-func RecordUpstreamLog(ctx context.Context, db *gorm.DB, aggCode, action, method, url string, httpStatus int, errMsg string, reqHeaders http.Header, reqBody, respBody string) {
-	if db == nil {
+type UpstreamTrace struct {
+	HTTPStatus   int    `json:"http_status"`
+	Curl         string `json:"curl"`
+	RequestBody  string `json:"request_body"`
+	ResponseBody string `json:"response_body"`
+}
+
+type upstreamTraceCtxKey struct{}
+
+// WithUpstreamTrace attaches an UpstreamTrace pointer to ctx so RecordUpstreamLog
+// captures the HTTP status, cURL command, request body, and response body.
+func WithUpstreamTrace(ctx context.Context, trace *UpstreamTrace) context.Context {
+	return context.WithValue(ctx, upstreamTraceCtxKey{}, trace)
+}
+
+func buildUpstreamCurl(method, targetURL string, reqHeaders http.Header, body string) string {
+	quote := func(v string) string {
+		return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
+	}
+	lines := []string{"curl -X " + method + " " + quote(targetURL)}
+	if reqHeaders != nil {
+		keys := make([]string, 0, len(reqHeaders))
+		for k := range reqHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			val := reqHeaders.Get(k)
+			if strings.EqualFold(k, "access-key") && len(val) > 10 {
+				val = val[:6] + "..." + val[len(val)-4:]
+			}
+			lines = append(lines, "  -H "+quote(strings.ToLower(k)+": "+val))
+		}
+	}
+	if body != "" {
+		lines = append(lines, "  -d "+quote(body))
+	}
+	return strings.Join(lines, " \\\n")
+}
+
+// SaveTransactionUpstreamTrace persists the captured upstream cURL, request body,
+// and response body onto a BalanceTransaction row.
+func SaveTransactionUpstreamTrace(ctx context.Context, db *gorm.DB, txnID int64, trace *UpstreamTrace) {
+	if db == nil || txnID <= 0 || trace == nil {
 		return
 	}
-	PruneOldUpstreamLogs(ctx, db, false)
+	if trace.Curl == "" && trace.RequestBody == "" && trace.ResponseBody == "" && trace.HTTPStatus == 0 {
+		return
+	}
+	_ = db.WithContext(ctx).Model(&models.BalanceTransaction{}).
+		Where("id = ?", txnID).
+		Updates(map[string]any{
+			"upstream_http_status":   trace.HTTPStatus,
+			"upstream_curl":          trace.Curl,
+			"upstream_request_body":  trace.RequestBody,
+			"upstream_response_body": trace.ResponseBody,
+		}).Error
+}
+
+// RecordUpstreamLog stores an upstream aggregator API call (request headers/body and response) for admin inspection.
+func RecordUpstreamLog(ctx context.Context, db *gorm.DB, aggCode, action, method, url string, httpStatus int, errMsg string, reqHeaders http.Header, reqBody, respBody string) {
 	const maxLen = 32768
 	if len(respBody) > maxLen {
 		respBody = respBody[:maxLen] + "\n...[truncated]"
@@ -298,6 +353,16 @@ func RecordUpstreamLog(ctx context.Context, db *gorm.DB, aggCode, action, method
 	if len(reqBody) > maxLen {
 		reqBody = reqBody[:maxLen] + "\n...[truncated]"
 	}
+	if trace, ok := ctx.Value(upstreamTraceCtxKey{}).(*UpstreamTrace); ok && trace != nil {
+		trace.HTTPStatus = httpStatus
+		trace.Curl = buildUpstreamCurl(method, url, reqHeaders, reqBody)
+		trace.RequestBody = reqBody
+		trace.ResponseBody = respBody
+	}
+	if db == nil {
+		return
+	}
+	PruneOldUpstreamLogs(ctx, db, false)
 	row := models.UpstreamErrorLog{
 		AggregatorCode: aggCode,
 		Action:         action,

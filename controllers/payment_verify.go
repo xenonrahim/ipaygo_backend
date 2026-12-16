@@ -169,7 +169,12 @@ func (pc *PaymentController) verifyAndSettle(s models.PaymentSession) {
 	}
 
 	mfs := &services.MFSService{DB: pc.DB}
-	found, upstreamErr := mfs.VerifyIncomingPayment(ctx, *s.MFSAccountID, s.TrxID, s.Amount, verifyDelay)
+	trace := &services.UpstreamTrace{}
+	traceCtx := services.WithUpstreamTrace(ctx, trace)
+	found, upstreamErr := mfs.VerifyIncomingPayment(traceCtx, *s.MFSAccountID, s.TrxID, s.Amount, verifyDelay)
+	if s.TransactionID > 0 {
+		services.SaveTransactionUpstreamTrace(ctx, pc.DB, s.TransactionID, trace)
+	}
 	if !found {
 		if upstreamErr != nil {
 			pc.flagForManualReview(ctx, s, "upstream verification failed: "+upstreamErr.Error())

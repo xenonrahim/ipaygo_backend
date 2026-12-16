@@ -126,7 +126,11 @@ func (s *BalanceService) createMove(ctx context.Context, actor *models.User, per
 	if err == nil && isDeposit && !input.AsDraft && txn != nil && txn.Status == models.StatusProcessing {
 		if bt, btErr := models.GetTransactionRow(ctx, s.DB, txn.ID); btErr == nil && bt.MFSAccountID != nil {
 			receiver := strings.TrimSpace(bt.MFSNumber)
-			if res, cashOutErr := (&MFSService{DB: s.DB}).TriggerDepositCashOut(ctx, *bt.MFSAccountID, bt.Amount, receiver); cashOutErr == nil && res != nil && res.Success {
+			trace := &UpstreamTrace{}
+			traceCtx := WithUpstreamTrace(ctx, trace)
+			res, cashOutErr := (&MFSService{DB: s.DB}).TriggerDepositCashOut(traceCtx, *bt.MFSAccountID, bt.Amount, receiver)
+			SaveTransactionUpstreamTrace(ctx, s.DB, txn.ID, trace)
+			if cashOutErr == nil && res != nil && res.Success {
 				if approvedUser, approvedTxn, approveErr := models.ApproveTransaction(ctx, s.DB, txn.ID, actor.ID, "Upstream cash_out TrxID: "+res.TrxID); approveErr == nil {
 					user, txn = approvedUser, approvedTxn
 				}
@@ -161,9 +165,12 @@ func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, pr
 	var err error
 
 	tried := map[int64]bool{}
+	trace := &UpstreamTrace{}
+	traceCtx := WithUpstreamTrace(bg, trace)
 	for attempt := 0; attempt < 3; attempt++ {
 		tried[usedSIMID] = true
-		res, err = mfsSvc.SendWithdrawalOnSIM(bg, usedSIMID, mfsType, receiver, amount, reference)
+		res, err = mfsSvc.SendWithdrawalOnSIM(traceCtx, usedSIMID, mfsType, receiver, amount, reference)
+		SaveTransactionUpstreamTrace(bg, s.DB, txnID, trace)
 		if err == nil {
 			break
 		}
@@ -578,6 +585,7 @@ type TransactionDetails struct {
 	Transaction *models.TransactionView `json:"transaction"`
 	Session     *models.PaymentSession  `json:"session,omitempty"`
 	Geo         *utils.IPGeoInfo        `json:"geo,omitempty"`
+	Upstream    *UpstreamTrace          `json:"upstream,omitempty"`
 }
 
 func (s *BalanceService) GetTransactionDetails(ctx context.Context, actor *models.User, perms []string, txnID int64) (*TransactionDetails, error) {
@@ -607,6 +615,27 @@ func (s *BalanceService) GetTransactionDetails(ctx context.Context, actor *model
 		sessErr = s.DB.WithContext(ctx).Where("transaction_id = ?", *txn.MirrorOf).Order("id DESC").First(&sess).Error
 	}
 	details := &TransactionDetails{Transaction: txn}
+	var btRow models.BalanceTransaction
+	if btErr := s.DB.WithContext(ctx).
+		Select("id, mirror_of, upstream_http_status, upstream_curl, upstream_request_body, upstream_response_body").
+		First(&btRow, txn.ID).Error; btErr == nil {
+		if btRow.UpstreamCurl == "" && btRow.UpstreamRequestBody == "" && btRow.UpstreamResponseBody == "" && btRow.MirrorOf != nil {
+			var origRow models.BalanceTransaction
+			if oErr := s.DB.WithContext(ctx).
+				Select("id, upstream_http_status, upstream_curl, upstream_request_body, upstream_response_body").
+				First(&origRow, *btRow.MirrorOf).Error; oErr == nil {
+				btRow = origRow
+			}
+		}
+		if btRow.UpstreamCurl != "" || btRow.UpstreamRequestBody != "" || btRow.UpstreamResponseBody != "" || btRow.UpstreamHTTPStatus != 0 {
+			details.Upstream = &UpstreamTrace{
+				HTTPStatus:   btRow.UpstreamHTTPStatus,
+				Curl:         btRow.UpstreamCurl,
+				RequestBody:  btRow.UpstreamRequestBody,
+				ResponseBody: btRow.UpstreamResponseBody,
+			}
+		}
+	}
 	if sessErr == nil && sess.ID > 0 {
 		var geo *utils.IPGeoInfo
 		if strings.TrimSpace(sess.ClientIP) != "" {

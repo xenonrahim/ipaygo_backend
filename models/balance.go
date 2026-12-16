@@ -108,9 +108,13 @@ type BalanceTransaction struct {
 	MFSNumber      string `gorm:"column:mfs_number;size:24;not null;default:''"`
 	MFSProvider    string `gorm:"column:mfs_provider;size:16;not null;default:''"`
 	MFSType        string `gorm:"column:mfs_type;size:16;not null;default:''"`
-	AggregatorCode string `gorm:"column:aggregator_code;size:48;not null;default:''"`
-	FromNumber     string `gorm:"column:from_number;size:32;not null;default:''"`
-	UpstreamTrxID  string `gorm:"column:upstream_trxid;size:80;index;not null;default:''"`
+	AggregatorCode       string `gorm:"column:aggregator_code;size:48;not null;default:''"`
+	FromNumber           string `gorm:"column:from_number;size:32;not null;default:''"`
+	UpstreamTrxID        string `gorm:"column:upstream_trxid;size:80;index;not null;default:''"`
+	UpstreamHTTPStatus   int    `gorm:"column:upstream_http_status;not null;default:0"`
+	UpstreamCurl         string `gorm:"column:upstream_curl;type:text;not null;default:''"`
+	UpstreamRequestBody  string `gorm:"column:upstream_request_body;type:text;not null;default:''"`
+	UpstreamResponseBody string `gorm:"column:upstream_response_body;type:text;not null;default:''"`
 
 	CreatedAt time.Time `gorm:"index:idx_bt_user_id_desc,priority:2,sort:desc;index:idx_bt_queue,priority:3,sort:desc"`
 }
@@ -181,8 +185,8 @@ const viewSelect = `
 	t.submitted_at, t.reviewed_at, t.settled_at,
 	t.counterparty_id, cp.name AS counterparty_name, cp.role AS counterparty_role,
 	t.mfs_number, t.mfs_provider, t.mfs_type,
-	COALESCE(NULLIF(t.from_number, ''), (SELECT ps.from_number FROM payment_sessions ps WHERE ps.transaction_id = t.id ORDER BY ps.id DESC LIMIT 1), (SELECT m.number FROM mfs_accounts m WHERE m.id = t.mfs_account_id LIMIT 1), '') AS from_number,
-	COALESCE(NULLIF(t.upstream_trxid, ''), (SELECT ps.trx_id FROM payment_sessions ps WHERE ps.transaction_id = t.id ORDER BY ps.id DESC LIMIT 1), '') AS trx_id,
+	COALESCE(NULLIF(t.from_number, ''), (SELECT ps.from_number FROM payment_sessions ps WHERE ps.transaction_id = t.id ORDER BY ps.id DESC LIMIT 1), (SELECT m.number FROM mfs_accounts m WHERE m.id = t.mfs_account_id LIMIT 1), (SELECT NULLIF(orig.from_number, '') FROM balance_transactions orig WHERE orig.id = t.mirror_of LIMIT 1), (SELECT ps.from_number FROM payment_sessions ps WHERE ps.transaction_id = t.mirror_of ORDER BY ps.id DESC LIMIT 1), (SELECT m.number FROM balance_transactions orig JOIN mfs_accounts m ON m.id = orig.mfs_account_id WHERE orig.id = t.mirror_of LIMIT 1), '') AS from_number,
+	COALESCE(NULLIF(t.upstream_trxid, ''), (SELECT ps.trx_id FROM payment_sessions ps WHERE ps.transaction_id = t.id ORDER BY ps.id DESC LIMIT 1), (SELECT NULLIF(orig.upstream_trxid, '') FROM balance_transactions orig WHERE orig.id = t.mirror_of LIMIT 1), (SELECT ps.trx_id FROM payment_sessions ps WHERE ps.transaction_id = t.mirror_of ORDER BY ps.id DESC LIMIT 1), '') AS trx_id,
 	t.created_at`
 
 func viewQuery(ctx context.Context, db *gorm.DB) *gorm.DB {
