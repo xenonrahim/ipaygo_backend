@@ -400,6 +400,7 @@ func (pc *PaymentController) startPanelHistorySyncer(ctx context.Context) {
 }
 
 func (pc *PaymentController) syncAllActivePanelHistory(ctx context.Context) {
+	services.PruneOldUpstreamLogs(ctx, pc.DB, false)
 	var accounts []models.MFSAccount
 	if err := pc.DB.WithContext(ctx).
 		Where("status = ? AND is_active = ?", models.MFSStatusApproved, true).

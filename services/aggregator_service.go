@@ -261,11 +261,36 @@ func formatUpstreamHeaders(h http.Header) string {
 	return string(b)
 }
 
+var (
+	lastUpstreamLogPruneMu sync.Mutex
+	lastUpstreamLogPruneAt time.Time
+)
+
+// PruneOldUpstreamLogs deletes upstream call logs older than 30 minutes.
+// When force is false, it runs at most once per minute to avoid extra DB writes.
+func PruneOldUpstreamLogs(ctx context.Context, db *gorm.DB, force bool) {
+	if db == nil {
+		return
+	}
+	if !force {
+		lastUpstreamLogPruneMu.Lock()
+		if time.Since(lastUpstreamLogPruneAt) < time.Minute {
+			lastUpstreamLogPruneMu.Unlock()
+			return
+		}
+		lastUpstreamLogPruneAt = time.Now()
+		lastUpstreamLogPruneMu.Unlock()
+	}
+	cutoff := time.Now().Add(-30 * time.Minute)
+	_ = db.WithContext(ctx).Where("created_at < ?", cutoff).Delete(&models.UpstreamErrorLog{}).Error
+}
+
 // RecordUpstreamLog stores an upstream aggregator API call (request headers/body and response) for admin inspection.
 func RecordUpstreamLog(ctx context.Context, db *gorm.DB, aggCode, action, method, url string, httpStatus int, errMsg string, reqHeaders http.Header, reqBody, respBody string) {
 	if db == nil {
 		return
 	}
+	PruneOldUpstreamLogs(ctx, db, false)
 	const maxLen = 32768
 	if len(respBody) > maxLen {
 		respBody = respBody[:maxLen] + "\n...[truncated]"

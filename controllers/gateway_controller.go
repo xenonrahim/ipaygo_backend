@@ -367,12 +367,37 @@ func buildCurlCommand(method, targetURL string, headers map[string]string, body 
 }
 
 func (gc *GatewayController) ListUpstreamErrorLogs(c *gin.Context) {
+	ctx := c.Request.Context()
+	services.PruneOldUpstreamLogs(ctx, gc.DB, true)
+
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	if page < 1 {
+		page = 1
+	}
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 100 {
+		limit = 100
+	}
+
+	var total int64
+	if err := gc.DB.WithContext(ctx).Model(&models.UpstreamErrorLog{}).Count(&total).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to count error logs"})
+		return
+	}
+
 	var logs []models.UpstreamErrorLog
-	if err := gc.DB.WithContext(c.Request.Context()).Order("id DESC").Limit(100).Find(&logs).Error; err != nil {
+	if err := gc.DB.WithContext(ctx).Order("id DESC").Offset((page - 1) * limit).Limit(limit).Find(&logs).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load error logs"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"logs": logs})
+	c.JSON(http.StatusOK, gin.H{
+		"logs":  logs,
+		"total": total,
+		"page":  page,
+		"limit": limit,
+	})
 }
 
 func (gc *GatewayController) DeleteUpstreamErrorLog(c *gin.Context) {
