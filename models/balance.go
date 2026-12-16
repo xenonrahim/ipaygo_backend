@@ -668,6 +668,9 @@ func createMove(ctx context.Context, db *gorm.DB, in MoveInput, isDeposit bool) 
 		}
 
 		if in.AsDraft {
+			if !isDeposit && u.Role == RoleMerchant && (u.Balance <= 0 || round2(bt.Amount) > round2(u.Balance)) {
+				return ErrOverCreditLimit
+			}
 			// A draft is priced on submit; leave the money and the rates alone.
 			if m := strings.ToLower(strings.TrimSpace(in.Method)); IsValidMFSProvider(m) {
 				bt.MFSProvider = m
@@ -750,7 +753,11 @@ func applySpec(bt *BalanceTransaction, spec *moveSpec) {
 func holdForWithdrawal(tx *gorm.DB, u *User, bt *BalanceTransaction) error {
 	totalHold := round2(bt.Amount + bt.ChargeAmount)
 	newBalance := round2(u.Balance - totalHold)
-	if newBalance < -u.CreditLimit {
+	if u.Role == RoleMerchant {
+		if u.Balance <= 0 || newBalance < 0 {
+			return ErrOverCreditLimit
+		}
+	} else if newBalance < -u.CreditLimit {
 		return ErrOverCreditLimit
 	}
 	newHeld := round2(u.Held + totalHold)

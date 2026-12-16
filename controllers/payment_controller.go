@@ -1511,13 +1511,14 @@ func (pc *PaymentController) H2HCreateWithdrawal(c *gin.Context) {
 		if ref == "" {
 			ref = "WDL-SANDBOX-" + strings.ToUpper(strings.TrimPrefix(token, "pay_"))
 		}
-		newSandboxBal := u.SandboxBalance
-		if u.SandboxBalance >= req.Amount {
-			newSandboxBal = u.SandboxBalance - req.Amount
-			_ = pc.DB.WithContext(ctx).Model(&models.User{}).
-				Where("id = ?", u.ID).
-				Update("sandbox_balance", newSandboxBal).Error
+		if u.SandboxBalance <= 0 || u.SandboxBalance < req.Amount {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "error": "insufficient sandbox balance"})
+			return
 		}
+		newSandboxBal := u.SandboxBalance - req.Amount
+		_ = pc.DB.WithContext(ctx).Model(&models.User{}).
+			Where("id = ?", u.ID).
+			Update("sandbox_balance", newSandboxBal).Error
 		sbx := models.SandboxPaymentSession{
 			Token:        token,
 			MerchantID:   u.ID,
