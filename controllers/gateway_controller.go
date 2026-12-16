@@ -820,9 +820,21 @@ func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
 	mfsSvc := &services.MFSService{DB: gc.DB}
 	trxID := strings.TrimSpace(req.TrxID)
 
+	if trxID != "" {
+		var localCount int64
+		q := gc.DB.WithContext(ctx).Model(&models.UpstreamHistoryEntry{}).Where("UPPER(txn_id) = UPPER(?)", trxID)
+		if req.MFSAccountID > 0 {
+			q = q.Where("mfs_account_id = ?", req.MFSAccountID)
+		}
+		if cErr := q.Count(&localCount).Error; cErr == nil && localCount > 0 {
+			c.JSON(http.StatusOK, gin.H{"ok": true, "synced_count": localCount, "accounts_synced": 0, "cached": true})
+			return
+		}
+	}
+
 	syncAccount := func(accID int64) (*services.MFSHistoryResult, error) {
 		res, err := mfsSvc.GetHistoryByID(ctx, accID, req.Limit, trxID)
-		if trxID != "" && (err != nil || res == nil || len(res.History) == 0) {
+		if trxID != "" && !errors.Is(err, services.ErrUpstreamRateLimited) && (err != nil || res == nil || len(res.History) == 0) {
 			// Many upstream panels reject or return "SIM not found" for ?trxid=...
 			// when the query doesn't match; fall back to fetching the latest list
 			// (which also caches all entries locally).
