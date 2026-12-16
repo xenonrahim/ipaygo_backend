@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -194,6 +195,23 @@ func UpgradeWebSocketWithProtocol(w http.ResponseWriter, r *http.Request, protoc
 		for {
 			if _, err := conn.Read(tmp); err != nil {
 				return
+			}
+		}
+	}()
+	// Send periodic WebSocket ping frames so reverse proxies (Nginx/Cloudflare)
+	// do not drop idle connections after 60s.
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-client.Done():
+				return
+			case <-ticker.C:
+				if err := client.writeFrame(0x9, nil); err != nil {
+					client.Close()
+					return
+				}
 			}
 		}
 	}()
