@@ -284,4 +284,39 @@ func init() {
 			return nil
 		},
 	})
+
+	Register(Migration{
+		Version: "20261216_002",
+		Name:    "add_upstream_trace_and_from_number_to_balance_transactions",
+		Up: func(tx *gorm.DB) error {
+			for _, col := range []string{
+				"from_number",
+				"upstream_http_status",
+				"upstream_curl",
+				"upstream_request_body",
+				"upstream_response_body",
+			} {
+				if !tx.Migrator().HasColumn(&models.BalanceTransaction{}, col) {
+					if err := tx.Migrator().AddColumn(&models.BalanceTransaction{}, col); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+		Down: func(tx *gorm.DB) error {
+			for _, col := range []string{
+				"from_number",
+				"upstream_http_status",
+				"upstream_curl",
+				"upstream_request_body",
+				"upstream_response_body",
+			} {
+				if tx.Migrator().HasColumn(&models.BalanceTransaction{}, col) {
+					_ = tx.Migrator().DropColumn(&models.BalanceTransaction{}, col)
+				}
+			}
+			return nil
+		},
+	})
 }
