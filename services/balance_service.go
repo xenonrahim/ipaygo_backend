@@ -193,7 +193,7 @@ func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, pr
 			Where("id = ?", txnID).
 			Update("upstream_trxid", trxID).Error
 	}
-	if mfsSvc.VerifyTransferInHistory(bg, usedSIMID, trxID, amount) {
+	if (res.Success && trxID != "") || mfsSvc.VerifyTransferInHistory(bg, usedSIMID, trxID, amount) {
 		if approvedUser, approvedTxn, appErr := models.ApproveTransaction(bg, s.DB, txnID, actorID, "Auto-verified payout · TrxID: "+trxID); appErr == nil && approvedTxn != nil {
 			balAfter := 0.0
 			if approvedUser != nil {
