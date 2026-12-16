@@ -257,20 +257,56 @@ func canCheckMFSBalance(actor *models.User, perms []string, owner *models.User) 
 	return false
 }
 
+// FlexUnixTime unmarshals Unix timestamps from int, float (e.g. 1797437087.393),
+// numeric string, or common date-time strings, normalizing milliseconds to seconds.
+type FlexUnixTime int64
+
+func (t *FlexUnixTime) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		*t = 0
+		return nil
+	}
+	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
+		s = strings.Trim(s, `"`)
+		if s == "" {
+			*t = 0
+			return nil
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+			if dt, err := time.Parse(layout, s); err == nil {
+				*t = FlexUnixTime(dt.Unix())
+				return nil
+			}
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		*t = 0
+		return nil
+	}
+	sec := int64(f)
+	if sec > 1_000_000_000_000 {
+		sec /= 1000
+	}
+	*t = FlexUnixTime(sec)
+	return nil
+}
+
 type MFSHistoryItem struct {
-	ID           int64   `json:"id"`
-	Operator     string  `json:"operator"`
-	AccountType  string  `json:"account_type"`
-	MSISDN       string  `json:"msisdn"`
-	TxnID        string  `json:"txn_id"`
-	Direction    string  `json:"direction"`
-	TxnType      string  `json:"txn_type"`
-	Amount       float64 `json:"amount"`
-	Fee          float64 `json:"fee"`
-	Counterparty string  `json:"counterparty"`
-	BalanceAfter float64 `json:"balance_after"`
-	Source       string  `json:"source"`
-	CreatedAt    float64 `json:"created_at"`
+	ID           int64        `json:"id"`
+	Operator     string       `json:"operator"`
+	AccountType  string       `json:"account_type"`
+	MSISDN       string       `json:"msisdn"`
+	TxnID        string       `json:"txn_id"`
+	Direction    string       `json:"direction"`
+	TxnType      string       `json:"txn_type"`
+	Amount       float64      `json:"amount"`
+	Fee          float64      `json:"fee"`
+	Counterparty string       `json:"counterparty"`
+	BalanceAfter float64      `json:"balance_after"`
+	Source       string       `json:"source"`
+	CreatedAt    FlexUnixTime `json:"created_at"`
 }
 
 type MFSHistoryResult struct {
@@ -625,7 +661,8 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, mfsAccountID int6
 		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "JSON parse error: "+err.Error(), req.Header, "", string(raw))
 		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
 	}
-	if resp.StatusCode >= 400 || !parsed.Success {
+	hasData := len(parsed.History) > 0 || (parsed.Txn != nil && strings.TrimSpace(parsed.Txn.TxnID) != "")
+	if resp.StatusCode >= 400 || strings.TrimSpace(parsed.Error) != "" || (!parsed.Success && !hasData) {
 		msg := strings.TrimSpace(parsed.Error)
 		if msg == "" {
 			msg = fmt.Sprintf("upstream rejected history check (HTTP %d)", resp.StatusCode)
@@ -642,6 +679,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, mfsAccountID int6
 		}
 		return nil, NewError(status, msg)
 	}
+	parsed.Success = true
 	resetHistoryRateLimit(mfsAccountID)
 
 	if parsed.Txn != nil && strings.TrimSpace(parsed.Txn.TxnID) != "" && len(parsed.History) == 0 {
@@ -1277,6 +1315,10 @@ func (s *MFSService) saveHistoryEntries(ctx context.Context, mfsAccountID int64,
 		if msisdn == "" {
 			msisdn = fallbackMSISDN
 		}
+		ts := int64(item.CreatedAt)
+		if ts <= 0 {
+			ts = now.Unix()
+		}
 		entries = append(entries, models.UpstreamHistoryEntry{
 			MFSAccountID:      mfsAccountID,
 			AggregatorCode:    strings.TrimSpace(aggregatorCode),
@@ -1292,7 +1334,7 @@ func (s *MFSService) saveHistoryEntries(ctx context.Context, mfsAccountID int64,
 			Counterparty:      strings.TrimSpace(item.Counterparty),
 			BalanceAfter:      item.BalanceAfter,
 			Source:            strings.TrimSpace(item.Source),
-			UpstreamCreatedAt: int64(item.CreatedAt),
+			UpstreamCreatedAt: ts,
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		})
