@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -633,6 +634,58 @@ func (s *BalanceService) GetTransactionDetails(ctx context.Context, actor *model
 				Curl:         btRow.UpstreamCurl,
 				RequestBody:  btRow.UpstreamRequestBody,
 				ResponseBody: btRow.UpstreamResponseBody,
+			}
+		}
+	}
+	if details.Upstream == nil {
+		ref := strings.TrimSpace(txn.Reference)
+		trx := strings.TrimSpace(txn.TrxID)
+		if txn.MirrorOf != nil {
+			var orig models.BalanceTransaction
+			if oErr := s.DB.WithContext(ctx).Select("id, reference, upstream_trxid").First(&orig, *txn.MirrorOf).Error; oErr == nil {
+				if strings.TrimSpace(orig.Reference) != "" {
+					ref = strings.TrimSpace(orig.Reference)
+				}
+				if trx == "" && strings.TrimSpace(orig.UpstreamTrxID) != "" {
+					trx = strings.TrimSpace(orig.UpstreamTrxID)
+				}
+			}
+		}
+		var errLog models.UpstreamErrorLog
+		q := s.DB.WithContext(ctx).Order("id DESC")
+		switch {
+		case trx != "" && ref != "":
+			q = q.Where("response_body ILIKE ? OR request_body ILIKE ?", "%"+trx+"%", "%"+ref+"%")
+		case trx != "":
+			q = q.Where("response_body ILIKE ?", "%"+trx+"%")
+		case ref != "":
+			q = q.Where("request_body ILIKE ?", "%"+ref+"%")
+		default:
+			q = nil
+		}
+		if q != nil && q.First(&errLog).Error == nil {
+			curl := ""
+			if errLog.URL != "" {
+				curl = "curl -X " + errLog.Method + " '" + errLog.URL + "'"
+				if errLog.RequestBody != "" {
+					curl += " -d '" + strings.ReplaceAll(errLog.RequestBody, "'", `'\''`) + "'"
+				}
+			}
+			details.Upstream = &UpstreamTrace{
+				HTTPStatus:   errLog.HTTPStatus,
+				Curl:         curl,
+				RequestBody:  errLog.RequestBody,
+				ResponseBody: errLog.ResponseBody,
+			}
+		} else if trx != "" {
+			var histEntry models.UpstreamHistoryEntry
+			if hErr := s.DB.WithContext(ctx).Where("UPPER(txn_id) = UPPER(?)", trx).First(&histEntry).Error; hErr == nil {
+				if b, mErr := json.MarshalIndent(histEntry, "", "  "); mErr == nil {
+					details.Upstream = &UpstreamTrace{
+						HTTPStatus:   200,
+						ResponseBody: string(b),
+					}
+				}
 			}
 		}
 	}
