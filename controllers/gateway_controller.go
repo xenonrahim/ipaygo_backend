@@ -834,16 +834,11 @@ func (gc *GatewayController) SyncUpstreamHistoryEntries(c *gin.Context) {
 	}
 
 	syncAccount := func(accID int64) (*services.MFSHistoryResult, error) {
-		res, err := mfsSvc.GetHistoryByID(ctx, accID, req.Limit, trxID)
-		if trxID != "" && !errors.Is(err, services.ErrUpstreamRateLimited) && (err != nil || res == nil || len(res.History) == 0) {
-			// Many upstream panels reject or return "SIM not found" for ?trxid=...
-			// when the query doesn't match; fall back to fetching the latest list
-			// (which also caches all entries locally).
-			if fallback, fbErr := mfsSvc.GetHistoryByID(ctx, accID, req.Limit, ""); fbErr == nil {
-				return fallback, nil
-			}
+		limit := req.Limit
+		if limit <= 0 {
+			limit = 50
 		}
-		return res, err
+		return mfsSvc.GetHistoryByID(ctx, accID, limit, "")
 	}
 
 	if req.MFSAccountID > 0 {

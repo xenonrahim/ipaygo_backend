@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"backend/models"
@@ -399,26 +400,41 @@ func (pc *PaymentController) startPanelHistorySyncer(ctx context.Context) {
 }
 
 func (pc *PaymentController) syncAllActivePanelHistory(ctx context.Context) {
-	syncCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-
 	var accounts []models.MFSAccount
-	if err := pc.DB.WithContext(syncCtx).
+	if err := pc.DB.WithContext(ctx).
 		Where("status = ? AND is_active = ?", models.MFSStatusApproved, true).
 		Order("id ASC").
-		Limit(20).
 		Find(&accounts).Error; err != nil || len(accounts) == 0 {
 		return
 	}
 
 	mfs := &services.MFSService{DB: pc.DB}
+	const maxWorkers = 10
+	sem := make(chan struct{}, maxWorkers)
+	var wg sync.WaitGroup
+
 	for _, acc := range accounts {
-		if syncCtx.Err() != nil {
-			return
+		if ctx.Err() != nil {
+			break
 		}
-		_, _ = mfs.GetHistoryByID(syncCtx, acc.ID, 50, "")
+		if !services.CanCallHistoryUpstream(acc.ID, time.Minute) {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(account models.MFSAccount) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			accCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			_, _ = mfs.GetHistoryByID(accCtx, account.ID, 50, "")
+		}(acc)
 	}
-	pc.sweepPendingLiveSessions(syncCtx, time.Now())
+	wg.Wait()
+
+	sweepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	pc.sweepPendingLiveSessions(sweepCtx, time.Now())
 }
 
 // sweepPendingLiveSessions checks pending/verifying live sessions that already have
@@ -431,7 +447,7 @@ func (pc *PaymentController) sweepPendingLiveSessions(ctx context.Context, now t
 		Where("status IN ? AND trx_id <> '' AND mfs_account_id IS NOT NULL AND mfs_account_id > 0 AND created_at >= ?",
 			[]string{sessPending, sessVerifying}, cutoff).
 		Order("id DESC").
-		Limit(20).
+		Limit(200).
 		Find(&pending).Error; err != nil || len(pending) == 0 {
 		return
 	}
