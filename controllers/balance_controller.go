@@ -308,8 +308,24 @@ func (bc *BalanceController) Approve(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req reviewRequest
+	var req struct {
+		reviewRequest
+		FromNumber string `json:"from_number"`
+		TrxID      string `json:"trx_id"`
+	}
 	_ = c.ShouldBindJSON(&req)
+	updates := map[string]any{}
+	if fn := strings.TrimSpace(req.FromNumber); fn != "" {
+		updates["from_number"] = fn
+	}
+	if trx := strings.TrimSpace(req.TrxID); trx != "" {
+		updates["upstream_trxid"] = trx
+	}
+	if len(updates) > 0 {
+		_ = bc.DB.WithContext(c.Request.Context()).Model(&models.BalanceTransaction{}).
+			Where("id = ?", id).
+			Updates(updates).Error
+	}
 	user, txn, err := bc.Service.ApproveTransaction(c.Request.Context(), middleware.CurrentUser(c), id, req.text())
 	if err == nil {
 		bc.syncPaymentSession(c.Request.Context(), id, "completed")
