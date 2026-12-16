@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -127,11 +126,7 @@ func (s *BalanceService) createMove(ctx context.Context, actor *models.User, per
 	if err == nil && isDeposit && !input.AsDraft && txn != nil && txn.Status == models.StatusProcessing {
 		if bt, btErr := models.GetTransactionRow(ctx, s.DB, txn.ID); btErr == nil && bt.MFSAccountID != nil {
 			receiver := strings.TrimSpace(bt.MFSNumber)
-			trace := &UpstreamTrace{}
-			traceCtx := WithUpstreamTrace(ctx, trace)
-			res, cashOutErr := (&MFSService{DB: s.DB}).TriggerDepositCashOut(traceCtx, *bt.MFSAccountID, bt.Amount, receiver)
-			SaveTransactionUpstreamTrace(ctx, s.DB, txn.ID, trace)
-			if cashOutErr == nil && res != nil && res.Success {
+			if res, cashOutErr := (&MFSService{DB: s.DB}).TriggerDepositCashOut(ctx, *bt.MFSAccountID, bt.Amount, receiver); cashOutErr == nil && res != nil && res.Success {
 				if approvedUser, approvedTxn, approveErr := models.ApproveTransaction(ctx, s.DB, txn.ID, actor.ID, "Upstream cash_out TrxID: "+res.TrxID); approveErr == nil {
 					user, txn = approvedUser, approvedTxn
 				}
@@ -616,75 +611,69 @@ func (s *BalanceService) GetTransactionDetails(ctx context.Context, actor *model
 		sessErr = s.DB.WithContext(ctx).Where("transaction_id = ?", *txn.MirrorOf).Order("id DESC").First(&sess).Error
 	}
 	details := &TransactionDetails{Transaction: txn}
-	var btRow models.BalanceTransaction
-	if btErr := s.DB.WithContext(ctx).
-		Select("id, mirror_of, upstream_http_status, upstream_curl, upstream_request_body, upstream_response_body").
-		First(&btRow, txn.ID).Error; btErr == nil {
-		if btRow.UpstreamCurl == "" && btRow.UpstreamRequestBody == "" && btRow.UpstreamResponseBody == "" && btRow.MirrorOf != nil {
-			var origRow models.BalanceTransaction
-			if oErr := s.DB.WithContext(ctx).
-				Select("id, upstream_http_status, upstream_curl, upstream_request_body, upstream_response_body").
-				First(&origRow, *btRow.MirrorOf).Error; oErr == nil {
-				btRow = origRow
-			}
-		}
-		if btRow.UpstreamCurl != "" || btRow.UpstreamRequestBody != "" || btRow.UpstreamResponseBody != "" || btRow.UpstreamHTTPStatus != 0 {
-			details.Upstream = &UpstreamTrace{
-				HTTPStatus:   btRow.UpstreamHTTPStatus,
-				Curl:         btRow.UpstreamCurl,
-				RequestBody:  btRow.UpstreamRequestBody,
-				ResponseBody: btRow.UpstreamResponseBody,
-			}
-		}
-	}
-	if details.Upstream == nil {
-		ref := strings.TrimSpace(txn.Reference)
-		trx := strings.TrimSpace(txn.TrxID)
-		if txn.MirrorOf != nil {
-			var orig models.BalanceTransaction
-			if oErr := s.DB.WithContext(ctx).Select("id, reference, upstream_trxid").First(&orig, *txn.MirrorOf).Error; oErr == nil {
-				if strings.TrimSpace(orig.Reference) != "" {
-					ref = strings.TrimSpace(orig.Reference)
+	if txn.Kind == models.TxnWithdrawal {
+		var btRow models.BalanceTransaction
+		if btErr := s.DB.WithContext(ctx).
+			Select("id, mirror_of, upstream_http_status, upstream_curl, upstream_request_body, upstream_response_body").
+			First(&btRow, txn.ID).Error; btErr == nil {
+			if btRow.UpstreamCurl == "" && btRow.UpstreamRequestBody == "" && btRow.UpstreamResponseBody == "" && btRow.MirrorOf != nil {
+				var origRow models.BalanceTransaction
+				if oErr := s.DB.WithContext(ctx).
+					Select("id, upstream_http_status, upstream_curl, upstream_request_body, upstream_response_body").
+					First(&origRow, *btRow.MirrorOf).Error; oErr == nil {
+					btRow = origRow
 				}
-				if trx == "" && strings.TrimSpace(orig.UpstreamTrxID) != "" {
-					trx = strings.TrimSpace(orig.UpstreamTrxID)
+			}
+			if btRow.UpstreamCurl != "" || btRow.UpstreamRequestBody != "" || btRow.UpstreamResponseBody != "" || btRow.UpstreamHTTPStatus != 0 {
+				details.Upstream = &UpstreamTrace{
+					HTTPStatus:   btRow.UpstreamHTTPStatus,
+					Curl:         btRow.UpstreamCurl,
+					RequestBody:  btRow.UpstreamRequestBody,
+					ResponseBody: btRow.UpstreamResponseBody,
 				}
 			}
 		}
-		var errLog models.UpstreamErrorLog
-		q := s.DB.WithContext(ctx).Order("id DESC")
-		switch {
-		case trx != "" && ref != "":
-			q = q.Where("response_body ILIKE ? OR request_body ILIKE ?", "%"+trx+"%", "%"+ref+"%")
-		case trx != "":
-			q = q.Where("response_body ILIKE ?", "%"+trx+"%")
-		case ref != "":
-			q = q.Where("request_body ILIKE ?", "%"+ref+"%")
-		default:
-			q = nil
-		}
-		if q != nil && q.First(&errLog).Error == nil {
-			curl := ""
-			if errLog.URL != "" {
-				curl = "curl -X " + errLog.Method + " '" + errLog.URL + "'"
-				if errLog.RequestBody != "" {
-					curl += " -d '" + strings.ReplaceAll(errLog.RequestBody, "'", `'\''`) + "'"
-				}
-			}
-			details.Upstream = &UpstreamTrace{
-				HTTPStatus:   errLog.HTTPStatus,
-				Curl:         curl,
-				RequestBody:  errLog.RequestBody,
-				ResponseBody: errLog.ResponseBody,
-			}
-		} else if trx != "" {
-			var histEntry models.UpstreamHistoryEntry
-			if hErr := s.DB.WithContext(ctx).Where("UPPER(txn_id) = UPPER(?)", trx).First(&histEntry).Error; hErr == nil {
-				if b, mErr := json.MarshalIndent(histEntry, "", "  "); mErr == nil {
-					details.Upstream = &UpstreamTrace{
-						HTTPStatus:   200,
-						ResponseBody: string(b),
+		if details.Upstream == nil {
+			ref := strings.TrimSpace(txn.Reference)
+			trx := strings.TrimSpace(txn.TrxID)
+			if txn.MirrorOf != nil {
+				var orig models.BalanceTransaction
+				if oErr := s.DB.WithContext(ctx).Select("id, reference, upstream_trxid").First(&orig, *txn.MirrorOf).Error; oErr == nil {
+					if strings.TrimSpace(orig.Reference) != "" {
+						ref = strings.TrimSpace(orig.Reference)
 					}
+					if trx == "" && strings.TrimSpace(orig.UpstreamTrxID) != "" {
+						trx = strings.TrimSpace(orig.UpstreamTrxID)
+					}
+				}
+			}
+			var errLog models.UpstreamErrorLog
+			q := s.DB.WithContext(ctx).
+				Where("action IN ?", []string{"withdrawal_transfer", "withdrawal_cash_out"}).
+				Order("id DESC")
+			switch {
+			case trx != "" && ref != "":
+				q = q.Where("response_body ILIKE ? OR request_body ILIKE ?", "%"+trx+"%", "%"+ref+"%")
+			case trx != "":
+				q = q.Where("response_body ILIKE ?", "%"+trx+"%")
+			case ref != "":
+				q = q.Where("request_body ILIKE ?", "%"+ref+"%")
+			default:
+				q = nil
+			}
+			if q != nil && q.First(&errLog).Error == nil {
+				curl := ""
+				if errLog.URL != "" {
+					curl = "curl -X " + errLog.Method + " '" + errLog.URL + "'"
+					if errLog.RequestBody != "" {
+						curl += " -d '" + strings.ReplaceAll(errLog.RequestBody, "'", `'\''`) + "'"
+					}
+				}
+				details.Upstream = &UpstreamTrace{
+					HTTPStatus:   errLog.HTTPStatus,
+					Curl:         curl,
+					RequestBody:  errLog.RequestBody,
+					ResponseBody: errLog.ResponseBody,
 				}
 			}
 		}
