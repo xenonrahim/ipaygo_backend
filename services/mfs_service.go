@@ -270,7 +270,7 @@ type MFSHistoryItem struct {
 	Counterparty string  `json:"counterparty"`
 	BalanceAfter float64 `json:"balance_after"`
 	Source       string  `json:"source"`
-	CreatedAt    int64   `json:"created_at"`
+	CreatedAt    float64 `json:"created_at"`
 }
 
 type MFSHistoryResult struct {
@@ -622,7 +622,7 @@ func (s *MFSService) doUpstreamHistoryGet(ctx context.Context, mfsAccountID int6
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "non-JSON response", req.Header, "", string(raw))
+		RecordUpstreamLog(ctx, s.DB, agg.Code, "mfs_history", http.MethodGet, endpoint, resp.StatusCode, "JSON parse error: "+err.Error(), req.Header, "", string(raw))
 		return nil, NewError(http.StatusBadGateway, fmt.Sprintf("upstream returned non-JSON (HTTP %d)", resp.StatusCode))
 	}
 	if resp.StatusCode >= 400 || !parsed.Success {
@@ -1292,7 +1292,7 @@ func (s *MFSService) saveHistoryEntries(ctx context.Context, mfsAccountID int64,
 			Counterparty:      strings.TrimSpace(item.Counterparty),
 			BalanceAfter:      item.BalanceAfter,
 			Source:            strings.TrimSpace(item.Source),
-			UpstreamCreatedAt: item.CreatedAt,
+			UpstreamCreatedAt: int64(item.CreatedAt),
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		})
