@@ -363,6 +363,11 @@ func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
 					}
 				}
 				pc.sweepPendingLiveSessions(ctx, now)
+				balSvc := pc.Balance
+				if balSvc == nil {
+					balSvc = &services.BalanceService{DB: pc.DB, Hub: pc.Hub}
+				}
+				balSvc.SweepWaitingWithdrawals(ctx)
 			}
 		}
 	}()
@@ -449,46 +454,44 @@ func (pc *PaymentController) sweepPendingLiveSessions(ctx context.Context, now t
 			[]string{sessPending, sessVerifying}, cutoff).
 		Order("id DESC").
 		Limit(200).
-		Find(&pending).Error; err != nil || len(pending) == 0 {
-		return
-	}
-
-	mfs := &services.MFSService{DB: pc.DB}
-	for _, s := range pending {
-		if s.TransactionID > 0 {
-			var bt models.BalanceTransaction
-			if lerr := pc.DB.WithContext(ctx).Select("id, status").First(&bt, s.TransactionID).Error; lerr == nil && bt.Status == models.StatusCompleted {
-				pc.setSessionStatus(ctx, s, sessCompleted)
-				continue
-			}
-		}
-		if s.MFSAccountID == nil || *s.MFSAccountID <= 0 {
-			continue
-		}
-		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		found := mfs.CheckIncomingPaymentCachedOnly(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
-		cancel()
-		if !found {
-			continue
-		}
-		if s.TransactionID > 0 {
-			_, _, appErr := models.ApproveTransaction(ctx, pc.DB, s.TransactionID, s.MerchantID,
-				"Auto-verified TrxID "+s.TrxID+" via upstream history")
-			if errors.Is(appErr, models.ErrNotPending) {
+		Find(&pending).Error; err == nil && len(pending) > 0 {
+		mfs := &services.MFSService{DB: pc.DB}
+		for _, s := range pending {
+			if s.TransactionID > 0 {
 				var bt models.BalanceTransaction
 				if lerr := pc.DB.WithContext(ctx).Select("id, status").First(&bt, s.TransactionID).Error; lerr == nil && bt.Status == models.StatusCompleted {
 					pc.setSessionStatus(ctx, s, sessCompleted)
-				} else {
-					pc.setSessionStatus(ctx, s, sessFailed)
+					continue
 				}
+			}
+			if s.MFSAccountID == nil || *s.MFSAccountID <= 0 {
 				continue
 			}
-			if appErr != nil {
-				log.Printf("sweep pending payment %s: approve txn %d failed: %v", s.Token, s.TransactionID, appErr)
+			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			found := mfs.CheckIncomingPaymentCachedOnly(checkCtx, *s.MFSAccountID, s.TrxID, s.Amount)
+			cancel()
+			if !found {
 				continue
 			}
+			if s.TransactionID > 0 {
+				_, _, appErr := models.ApproveTransaction(ctx, pc.DB, s.TransactionID, s.MerchantID,
+					"Auto-verified TrxID "+s.TrxID+" via upstream history")
+				if errors.Is(appErr, models.ErrNotPending) {
+					var bt models.BalanceTransaction
+					if lerr := pc.DB.WithContext(ctx).Select("id, status").First(&bt, s.TransactionID).Error; lerr == nil && bt.Status == models.StatusCompleted {
+						pc.setSessionStatus(ctx, s, sessCompleted)
+					} else {
+						pc.setSessionStatus(ctx, s, sessFailed)
+					}
+					continue
+				}
+				if appErr != nil {
+					log.Printf("sweep pending payment %s: approve txn %d failed: %v", s.Token, s.TransactionID, appErr)
+					continue
+				}
+			}
+			pc.setSessionStatus(ctx, s, sessCompleted)
 		}
-		pc.setSessionStatus(ctx, s, sessCompleted)
 	}
 
 	var sentWithdrawals []models.BalanceTransaction

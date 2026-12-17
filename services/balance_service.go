@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"backend/models"
@@ -17,6 +18,27 @@ import (
 type BalanceService struct {
 	DB  *gorm.DB
 	Hub *utils.WSHub
+}
+
+var (
+	payoutInFlightMu sync.Mutex
+	payoutInFlight   = make(map[int64]bool)
+)
+
+func tryClaimPayout(txnID int64) bool {
+	payoutInFlightMu.Lock()
+	defer payoutInFlightMu.Unlock()
+	if payoutInFlight[txnID] {
+		return false
+	}
+	payoutInFlight[txnID] = true
+	return true
+}
+
+func releasePayoutClaim(txnID int64) {
+	payoutInFlightMu.Lock()
+	delete(payoutInFlight, txnID)
+	payoutInFlightMu.Unlock()
 }
 
 // MoveRequestInput is a requested deposit or withdrawal, possibly a draft.
@@ -143,7 +165,7 @@ func (s *BalanceService) createMove(ctx context.Context, actor *models.User, per
 			"mfs_number":    txn.MFSNumber,
 			"status":        txn.Status,
 		}, false)
-		if withdrawalSIM != nil {
+		if withdrawalSIM != nil && tryClaimPayout(txn.ID) {
 			_ = models.AssignTransactionMFS(ctx, s.DB, txn.ID, withdrawalSIM.ID)
 			go s.processWithdrawalPayout(txn.ID, actor.ID, withdrawalSIM.ID, input.Method, input.MFSType, strings.TrimSpace(input.MFSNumber), txn.Amount, txn.Reference)
 		}
@@ -152,6 +174,7 @@ func (s *BalanceService) createMove(ctx context.Context, actor *models.User, per
 }
 
 func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, provider, mfsType, receiver string, amount float64, reference string) {
+	defer releasePayoutClaim(txnID)
 	bg, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -190,6 +213,7 @@ func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, pr
 		return
 	}
 
+	InvalidateSIMCache(usedSIMID)
 	trxID := strings.TrimSpace(res.TrxID)
 	if trxID != "" {
 		_ = s.DB.WithContext(bg).Model(&models.BalanceTransaction{}).
@@ -254,6 +278,9 @@ func (s *BalanceService) RetryWithdrawal(ctx context.Context, actor *models.User
 	if sim == nil {
 		return NewError(http.StatusUnprocessableEntity, "no online MFS SIM is currently ready for "+bt.Method)
 	}
+	if !tryClaimPayout(bt.ID) {
+		return NewError(http.StatusConflict, "this withdrawal payout is already in progress")
+	}
 	_ = models.AssignTransactionMFS(ctx, s.DB, bt.ID, sim.ID)
 	_ = s.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
 		Where("id = ?", bt.ID).
@@ -266,6 +293,51 @@ func (s *BalanceService) RetryWithdrawal(ctx context.Context, actor *models.User
 	}
 	go s.processWithdrawalPayout(bt.ID, actor.ID, sim.ID, bt.Method, bt.MFSType, receiver, bt.Amount, bt.Reference)
 	return nil
+}
+
+// SweepWaitingWithdrawals checks processing withdrawals that have no upstream_trxid yet
+// and automatically dispatches them as soon as an online Personal SIM with sufficient
+// balance becomes available.
+func (s *BalanceService) SweepWaitingWithdrawals(ctx context.Context) {
+	if s == nil || s.DB == nil {
+		return
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	var waiting []models.BalanceTransaction
+	if err := s.DB.WithContext(ctx).
+		Where("kind = ? AND status = ? AND upstream_trxid = '' AND mfs_type = ? AND mfs_number <> '' AND created_at >= ?",
+			models.TxnWithdrawal, models.StatusProcessing, models.MFSTypePersonal, cutoff).
+		Order("id ASC").
+		Limit(20).
+		Find(&waiting).Error; err != nil || len(waiting) == 0 {
+		return
+	}
+
+	mfsSvc := &MFSService{DB: s.DB}
+	for _, w := range waiting {
+		if ctx.Err() != nil {
+			return
+		}
+		if !models.IsValidMFSProvider(w.Method) || strings.TrimSpace(w.MFSNumber) == "" {
+			continue
+		}
+		if !tryClaimPayout(w.ID) {
+			continue
+		}
+		sim, simErr := mfsSvc.SelectWithdrawalSIM(ctx, w.Method, w.MFSType, w.Amount)
+		if simErr != nil || sim == nil {
+			releasePayoutClaim(w.ID)
+			continue
+		}
+		_ = models.AssignTransactionMFS(ctx, s.DB, w.ID, sim.ID)
+		_ = s.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+			Where("id = ?", w.ID).
+			Update("note", "Auto-dispatching payout…").Error
+		if s.Hub != nil {
+			s.Hub.Broadcast("ledger", map[string]any{"type": "txn_updated"})
+		}
+		s.processWithdrawalPayout(w.ID, w.UserID, sim.ID, w.Method, w.MFSType, strings.TrimSpace(w.MFSNumber), w.Amount, w.Reference)
+	}
 }
 
 // -------------------------------------------------------------------------
