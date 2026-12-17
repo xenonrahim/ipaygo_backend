@@ -331,6 +331,18 @@ func (pc *PaymentController) expireIfTimedOut(ctx context.Context, sess *models.
 func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
 	pc.startPanelHistorySyncer(ctx)
 	go func() {
+		// Run an initial withdrawal sweep shortly after startup so waiting payouts don't wait for the first tick.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(4 * time.Second):
+			balSvc := pc.Balance
+			if balSvc == nil {
+				balSvc = &services.BalanceService{DB: pc.DB, Hub: pc.Hub}
+			}
+			balSvc.SweepWaitingWithdrawals(ctx)
+		}
+
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -367,7 +379,7 @@ func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
 				if balSvc == nil {
 					balSvc = &services.BalanceService{DB: pc.DB, Hub: pc.Hub}
 				}
-				balSvc.SweepWaitingWithdrawals(ctx)
+				go balSvc.SweepWaitingWithdrawals(ctx)
 			}
 		}
 	}()

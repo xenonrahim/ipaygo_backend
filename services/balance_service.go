@@ -21,8 +21,10 @@ type BalanceService struct {
 }
 
 var (
-	payoutInFlightMu sync.Mutex
-	payoutInFlight   = make(map[int64]bool)
+	payoutInFlightMu    sync.Mutex
+	payoutInFlight      = make(map[int64]bool)
+	payoutFailCooldown  = make(map[int64]time.Time)
+	sweepWithdrawalsRun sync.Mutex
 )
 
 func tryClaimPayout(txnID int64) bool {
@@ -38,6 +40,19 @@ func tryClaimPayout(txnID int64) bool {
 func releasePayoutClaim(txnID int64) {
 	payoutInFlightMu.Lock()
 	delete(payoutInFlight, txnID)
+	payoutInFlightMu.Unlock()
+}
+
+func inPayoutCooldown(txnID int64) bool {
+	payoutInFlightMu.Lock()
+	defer payoutInFlightMu.Unlock()
+	until, ok := payoutFailCooldown[txnID]
+	return ok && time.Now().Before(until)
+}
+
+func setPayoutCooldown(txnID int64, d time.Duration) {
+	payoutInFlightMu.Lock()
+	payoutFailCooldown[txnID] = time.Now().Add(d)
 	payoutInFlightMu.Unlock()
 }
 
@@ -203,6 +218,7 @@ func (s *BalanceService) processWithdrawalPayout(txnID, actorID, simID int64, pr
 	}
 
 	if err != nil {
+		setPayoutCooldown(txnID, 60*time.Second)
 		// Keep the withdrawal held in processing/pending so an admin can retry or reject later.
 		_ = s.DB.WithContext(bg).Model(&models.BalanceTransaction{}).
 			Where("id = ?", txnID).
@@ -295,17 +311,59 @@ func (s *BalanceService) RetryWithdrawal(ctx context.Context, actor *models.User
 	return nil
 }
 
+// findMatchingOutgoingHistory checks upstream_history_entries for an outgoing
+// transfer matching the withdrawal's operator, receiver, amount, and time window
+// that hasn't already been linked to another transaction.
+func (s *BalanceService) findMatchingOutgoingHistory(ctx context.Context, w *models.BalanceTransaction) *models.UpstreamHistoryEntry {
+	if s.DB == nil || w == nil {
+		return nil
+	}
+	normRecv := models.NormalizeMFSNumber(w.MFSNumber)
+	if normRecv == "" {
+		return nil
+	}
+	var entries []models.UpstreamHistoryEntry
+	minTS := w.CreatedAt.Add(-2 * time.Minute).Unix()
+	if err := s.DB.WithContext(ctx).
+		Where("LOWER(operator) = LOWER(?) AND ABS(amount - ?) < 0.01 AND upstream_created_at >= ? AND LOWER(direction) IN ?",
+			w.Method, w.Amount, minTS, []string{"out", "outgoing", "debit", "dr", "sent", "send"}).
+		Order("id DESC").
+		Limit(20).
+		Find(&entries).Error; err != nil || len(entries) == 0 {
+		return nil
+	}
+	for i := range entries {
+		e := &entries[i]
+		if models.NormalizeMFSNumber(e.Counterparty) != normRecv {
+			continue
+		}
+		var usedCount int64
+		if err := s.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+			Where("UPPER(upstream_trxid) = UPPER(?) AND id <> ?", e.TxnID, w.ID).
+			Count(&usedCount).Error; err == nil && usedCount > 0 {
+			continue
+		}
+		return e
+	}
+	return nil
+}
+
 // SweepWaitingWithdrawals checks processing withdrawals that have no upstream_trxid yet
 // and automatically dispatches them as soon as an online Personal SIM with sufficient
-// balance becomes available.
+// balance becomes available (with strict duplicate-payout guards).
 func (s *BalanceService) SweepWaitingWithdrawals(ctx context.Context) {
 	if s == nil || s.DB == nil {
 		return
 	}
+	if !sweepWithdrawalsRun.TryLock() {
+		return
+	}
+	defer sweepWithdrawalsRun.Unlock()
+
 	cutoff := time.Now().Add(-24 * time.Hour)
 	var waiting []models.BalanceTransaction
 	if err := s.DB.WithContext(ctx).
-		Where("kind = ? AND status = ? AND upstream_trxid = '' AND mfs_type = ? AND mfs_number <> '' AND created_at >= ?",
+		Where("kind = ? AND status = ? AND upstream_trxid = '' AND LOWER(mfs_type) = ? AND mfs_number <> '' AND created_at >= ?",
 			models.TxnWithdrawal, models.StatusProcessing, models.MFSTypePersonal, cutoff).
 		Order("id ASC").
 		Limit(20).
@@ -321,22 +379,76 @@ func (s *BalanceService) SweepWaitingWithdrawals(ctx context.Context) {
 		if !models.IsValidMFSProvider(w.Method) || strings.TrimSpace(w.MFSNumber) == "" {
 			continue
 		}
+		if inPayoutCooldown(w.ID) {
+			continue
+		}
 		if !tryClaimPayout(w.ID) {
 			continue
 		}
-		sim, simErr := mfsSvc.SelectWithdrawalSIM(ctx, w.Method, w.MFSType, w.Amount)
+
+		// Layer 1 guard: re-read fresh row from DB to confirm it is still waiting.
+		var fresh models.BalanceTransaction
+		if err := s.DB.WithContext(ctx).First(&fresh, w.ID).Error; err != nil {
+			releasePayoutClaim(w.ID)
+			continue
+		}
+		if fresh.Status != models.StatusProcessing || strings.TrimSpace(fresh.UpstreamTrxID) != "" {
+			releasePayoutClaim(w.ID)
+			continue
+		}
+		// Layer 2 guard: never re-send if upstream already returned HTTP 2xx or marked sent.
+		if (fresh.UpstreamHTTPStatus >= 200 && fresh.UpstreamHTTPStatus < 300) ||
+			strings.HasPrefix(fresh.Note, "Transfer sent") {
+			releasePayoutClaim(w.ID)
+			continue
+		}
+
+		// Layer 3 guard: check if an outgoing transfer already exists in synced history.
+		if match := s.findMatchingOutgoingHistory(ctx, &fresh); match != nil {
+			trxID := strings.TrimSpace(match.TxnID)
+			_ = s.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
+				Where("id = ?", fresh.ID).
+				Update("upstream_trxid", trxID).Error
+			if match.MFSAccountID > 0 {
+				_ = models.AssignTransactionMFS(ctx, s.DB, fresh.ID, match.MFSAccountID)
+			}
+			if approvedUser, approvedTxn, appErr := models.ApproveTransaction(ctx, s.DB, fresh.ID, fresh.UserID, "Auto-verified payout · TrxID: "+trxID); appErr == nil && approvedTxn != nil {
+				balAfter := 0.0
+				if approvedUser != nil {
+					balAfter = approvedUser.Balance
+				}
+				DispatchMerchantWebhook(s.DB, approvedTxn.UserID, "withdrawal.completed", map[string]any{
+					"reference":     approvedTxn.Reference,
+					"amount":        approvedTxn.Amount,
+					"charge_amount": approvedTxn.ChargeAmount,
+					"method":        approvedTxn.Method,
+					"mfs_type":      approvedTxn.MFSType,
+					"mfs_number":    approvedTxn.MFSNumber,
+					"trx_id":        trxID,
+					"balance_after": balAfter,
+					"status":        approvedTxn.Status,
+				}, false)
+				if s.Hub != nil {
+					s.Hub.Broadcast("ledger", map[string]any{"type": "txn_updated"})
+				}
+			}
+			releasePayoutClaim(w.ID)
+			continue
+		}
+
+		sim, simErr := mfsSvc.SelectWithdrawalSIM(ctx, fresh.Method, fresh.MFSType, fresh.Amount)
 		if simErr != nil || sim == nil {
 			releasePayoutClaim(w.ID)
 			continue
 		}
-		_ = models.AssignTransactionMFS(ctx, s.DB, w.ID, sim.ID)
+		_ = models.AssignTransactionMFS(ctx, s.DB, fresh.ID, sim.ID)
 		_ = s.DB.WithContext(ctx).Model(&models.BalanceTransaction{}).
-			Where("id = ?", w.ID).
+			Where("id = ?", fresh.ID).
 			Update("note", "Auto-dispatching payout…").Error
 		if s.Hub != nil {
 			s.Hub.Broadcast("ledger", map[string]any{"type": "txn_updated"})
 		}
-		s.processWithdrawalPayout(w.ID, w.UserID, sim.ID, w.Method, w.MFSType, strings.TrimSpace(w.MFSNumber), w.Amount, w.Reference)
+		s.processWithdrawalPayout(fresh.ID, fresh.UserID, sim.ID, fresh.Method, fresh.MFSType, strings.TrimSpace(fresh.MFSNumber), fresh.Amount, fresh.Reference)
 	}
 }
 
