@@ -444,6 +444,123 @@ func postMirrors(tx *gorm.DB, counterpartyID int64, delta float64, kind string, 
 	return nil
 }
 
+// creditPartnerCommissionMargin credits (partnerCommissionPct - agentCommissionPct)
+// of a completed deposit/withdrawal to the agent's parent partner as a separate
+// commission ledger entry and returns the credited margin amount.
+func creditPartnerCommissionMargin(ctx context.Context, tx *gorm.DB, bt *BalanceTransaction, actorID int64) (float64, error) {
+	if bt.CounterpartyID == nil || (bt.Kind != TxnDeposit && bt.Kind != TxnWithdrawal) {
+		return 0, nil
+	}
+	var agent User
+	if err := tx.First(&agent, *bt.CounterpartyID).Error; err != nil {
+		return 0, err
+	}
+	if agent.Role != RoleAgent || agent.PartnerID == nil {
+		return 0, nil
+	}
+	var partner User
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&partner, *agent.PartnerID).Error; err != nil {
+		return 0, err
+	}
+	if partner.Role != RolePartner {
+		return 0, nil
+	}
+	partnerRates, err := ResolveEffectiveRates(ctx, tx, partner, bt.MFSProvider, bt.MFSType)
+	if err != nil {
+		return 0, err
+	}
+	partnerPct := partnerRates.WithdrawCommissionPct
+	if bt.Kind == TxnDeposit {
+		partnerPct = partnerRates.DepositCommissionPct
+	}
+	partnerGross := round2(bt.Amount * partnerPct / 100)
+	margin := round2(partnerGross - bt.CommissionAmount)
+	if margin <= 0 {
+		return 0, nil
+	}
+	newBal := round2(partner.Balance + margin)
+	if err := setBalance(tx, partner.ID, newBal, nil); err != nil {
+		return 0, err
+	}
+	now := time.Now()
+	entry := &BalanceTransaction{
+		UserID:           partner.ID,
+		Kind:             TxnAdjustment,
+		Type:             "credit",
+		Status:           StatusCompleted,
+		Method:           "commission",
+		Amount:           margin,
+		CommissionAmount: margin,
+		BalanceBefore:    round2(partner.Balance),
+		BalanceAfter:     newBal,
+		HeldAfter:        round2(partner.Held),
+		Note:             fmt.Sprintf("partner commission margin (%.2f%%)", partnerPct),
+		MirrorOf:         &bt.ID,
+		CounterpartyID:   &agent.ID,
+		MFSNumber:        bt.MFSNumber,
+		MFSProvider:      bt.MFSProvider,
+		MFSType:          bt.MFSType,
+		RequestedBy:      &actorID,
+		CreatedBy:        &actorID,
+		ReviewedBy:       &actorID,
+		ReviewedAt:       &now,
+		SettledAt:        &now,
+	}
+	if err := createTxn(tx, entry); err != nil {
+		return 0, err
+	}
+	return margin, nil
+}
+
+// reversePartnerCommissionMargin reverses any partner commission margin entry
+// previously credited for origID.
+func reversePartnerCommissionMargin(tx *gorm.DB, origID, revID, actorID int64) error {
+	var commEntries []BalanceTransaction
+	if err := tx.Where("mirror_of = ? AND method = ? AND status = ?", origID, "commission", StatusCompleted).
+		Find(&commEntries).Error; err != nil {
+		return err
+	}
+	now := time.Now()
+	for _, ce := range commEntries {
+		var partner User
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&partner, ce.UserID).Error; err != nil {
+			return err
+		}
+		newBal := round2(partner.Balance - ce.Amount)
+		if err := setBalance(tx, partner.ID, newBal, nil); err != nil {
+			return err
+		}
+		revEntry := &BalanceTransaction{
+			UserID:           partner.ID,
+			Kind:             TxnReversal,
+			Type:             "debit",
+			Status:           StatusCompleted,
+			Method:           "commission",
+			Amount:           ce.Amount,
+			CommissionAmount: -ce.Amount,
+			BalanceBefore:    round2(partner.Balance),
+			BalanceAfter:     newBal,
+			HeldAfter:        round2(partner.Held),
+			Note:             "partner commission reversal",
+			ReversalOf:       &ce.ID,
+			MirrorOf:         &revID,
+			CounterpartyID:   ce.CounterpartyID,
+			MFSNumber:        ce.MFSNumber,
+			MFSProvider:      ce.MFSProvider,
+			MFSType:          ce.MFSType,
+			RequestedBy:      &actorID,
+			CreatedBy:        &actorID,
+			ReviewedBy:       &actorID,
+			ReviewedAt:       &now,
+			SettledAt:        &now,
+		}
+		if err := createTxn(tx, revEntry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // -------------------------------------------------------------------------
 // Instant admin adjustment
 // -------------------------------------------------------------------------
@@ -1012,6 +1129,16 @@ func ApproveTransaction(ctx context.Context, db *gorm.DB, txnID, reviewerID int6
 			if err := postMirrors(tx, *bt.CounterpartyID, mirrorDelta, bt.Kind, bt.ID, bt.UserID, reviewerID, bt.MFSNumber, bt.MFSProvider, bt.MFSType); err != nil {
 				return err
 			}
+			partnerMargin, err := creditPartnerCommissionMargin(ctx, tx, bt, reviewerID)
+			if err != nil {
+				return err
+			}
+			if partnerMargin > 0 {
+				if err := tx.Model(&BalanceTransaction{}).Where("id = ?", txnID).
+					Update("admin_profit", round2(bt.ChargeAmount-bt.CommissionAmount-partnerMargin)).Error; err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -1160,6 +1287,9 @@ func ReverseTransaction(ctx context.Context, db *gorm.DB, txnID, actorID int64, 
 				origMirror = round2(orig.Amount + orig.CommissionAmount)
 			}
 			if err := postMirrors(tx, *orig.CounterpartyID, -origMirror, TxnReversal, rev.ID, orig.UserID, actorID, orig.MFSNumber, orig.MFSProvider, orig.MFSType); err != nil {
+				return err
+			}
+			if err := reversePartnerCommissionMargin(tx, orig.ID, rev.ID, actorID); err != nil {
 				return err
 			}
 		}
