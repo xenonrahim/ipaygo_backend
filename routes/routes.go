@@ -80,6 +80,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	smtpCtrl := &controllers.SMTPController{DB: db}
 	developerCtrl := &controllers.DeveloperController{DB: db}
 	paymentCtrl := &controllers.PaymentController{DB: db, Hub: wsHub, Balance: balanceSvc}
+	cronCtrl := &controllers.CronController{DB: db, Payment: paymentCtrl}
 	paymentCtrl.StartExpirySweeper(context.Background())
 
 	api := router.Group("/api")
@@ -217,6 +218,9 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			protected.GET("/system/payment-ips", middleware.RequireAnyPermission("roles:manage", "balance:manage"), rateLimitCtrl.ListPaymentIPs)
 			protected.GET("/system/environment", envCtrl.GetEnvironment)
 			protected.PUT("/system/environment", middleware.RequireAnyPermission("roles:manage", "balance:manage"), envCtrl.SaveEnvironment)
+			protected.GET("/system/cron-jobs", middleware.RequireAnyPermission("roles:manage", "balance:manage"), cronCtrl.ListCronJobs)
+			protected.PUT("/system/cron-jobs/:id", middleware.RequireAnyPermission("roles:manage", "balance:manage"), cronCtrl.UpdateCronJob)
+			protected.POST("/system/cron-jobs/:id/run", middleware.RequireAnyPermission("roles:manage", "balance:manage"), cronCtrl.RunCronJob)
 			protected.GET("/system/smtp", middleware.RequireAnyPermission("roles:manage", "balance:manage"), smtpCtrl.GetSMTPSettings)
 			protected.PUT("/system/smtp", middleware.RequireAnyPermission("roles:manage", "balance:manage"), smtpCtrl.SaveSMTPSettings)
 			protected.POST("/system/smtp/test", middleware.RequireAnyPermission("roles:manage", "balance:manage"), smtpCtrl.TestSMTPSettings)

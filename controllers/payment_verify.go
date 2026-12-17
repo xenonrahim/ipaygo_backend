@@ -325,70 +325,91 @@ func (pc *PaymentController) expireIfTimedOut(ctx context.Context, sess *models.
 	return sess.Status == sessPending
 }
 
+func (pc *PaymentController) runExpirySweepOnce(ctx context.Context, now time.Time) {
+	var expired []models.PaymentSession
+	cutoff := now.Add(-models.DefaultPaymentTimeout)
+	err := pc.DB.WithContext(ctx).
+		Where("status IN ?", []string{sessInitiated, sessVerifying, sessFailed}).
+		Where("(expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at <= ?)", now, cutoff).
+		Limit(100).
+		Find(&expired).Error
+	if err == nil {
+		for i := range expired {
+			pc.expireIfTimedOut(ctx, &expired[i], now)
+		}
+	}
+	var expiredSandbox []models.SandboxPaymentSession
+	if sErr := pc.DB.WithContext(ctx).
+		Where("status IN ?", []string{sessInitiated, sessVerifying, sessFailed}).
+		Where("(expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at <= ?)", now, cutoff).
+		Limit(100).
+		Find(&expiredSandbox).Error; sErr == nil {
+		for i := range expiredSandbox {
+			conv := expiredSandbox[i].ToPaymentSession()
+			pc.expireIfTimedOut(ctx, &conv, now)
+		}
+	}
+	pc.sweepPendingLiveSessions(ctx, now)
+}
+
 // StartExpirySweeper periodically marks timed-out checkout sessions as pending
 // even if the customer closed the browser tab before the countdown finished,
-// and starts the 1-minute panel history syncer.
+// and starts the panel history syncer and waiting withdrawal payout sweeper.
 func (pc *PaymentController) StartExpirySweeper(ctx context.Context) {
 	pc.startPanelHistorySyncer(ctx)
 	go func() {
+		balSvc := pc.Balance
+		if balSvc == nil {
+			balSvc = &services.BalanceService{DB: pc.DB, Hub: pc.Hub}
+		}
+
 		// Run an initial withdrawal sweep shortly after startup so waiting payouts don't wait for the first tick.
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(4 * time.Second):
-			balSvc := pc.Balance
-			if balSvc == nil {
-				balSvc = &services.BalanceService{DB: pc.DB, Hub: pc.Hub}
+			if _, enabled := services.GetCronConfig(ctx, pc.DB, "waiting_withdrawal_payout"); enabled {
+				start := time.Now()
+				balSvc.SweepWaitingWithdrawals(ctx)
+				services.RecordCronRun(ctx, pc.DB, "waiting_withdrawal_payout", time.Since(start), "Startup sweep")
 			}
-			balSvc.SweepWaitingWithdrawals(ctx)
 		}
 
-		ticker := time.NewTicker(15 * time.Second)
+		lastExpiryAt := time.Time{}
+		lastWithdrawalAt := time.Now()
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				var expired []models.PaymentSession
-				cutoff := now.Add(-models.DefaultPaymentTimeout)
-				err := pc.DB.WithContext(ctx).
-					Where("status IN ?", []string{sessInitiated, sessVerifying, sessFailed}).
-					Where("(expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at <= ?)", now, cutoff).
-					Limit(100).
-					Find(&expired).Error
-				if err != nil {
-					continue
+				expInterval, expEnabled := services.GetCronConfig(ctx, pc.DB, "expiry_session_sweeper")
+				if expEnabled && (lastExpiryAt.IsZero() || now.Sub(lastExpiryAt) >= expInterval) {
+					start := time.Now()
+					pc.runExpirySweepOnce(ctx, now)
+					services.RecordCronRun(ctx, pc.DB, "expiry_session_sweeper", time.Since(start), "Scheduled sweep")
+					lastExpiryAt = time.Now()
 				}
-				for i := range expired {
-					pc.expireIfTimedOut(ctx, &expired[i], now)
+
+				wdlInterval, wdlEnabled := services.GetCronConfig(ctx, pc.DB, "waiting_withdrawal_payout")
+				if wdlEnabled && now.Sub(lastWithdrawalAt) >= wdlInterval {
+					lastWithdrawalAt = time.Now()
+					go func() {
+						start := time.Now()
+						balSvc.SweepWaitingWithdrawals(ctx)
+						services.RecordCronRun(ctx, pc.DB, "waiting_withdrawal_payout", time.Since(start), "Scheduled sweep")
+					}()
 				}
-				var expiredSandbox []models.SandboxPaymentSession
-				if sErr := pc.DB.WithContext(ctx).
-					Where("status IN ?", []string{sessInitiated, sessVerifying, sessFailed}).
-					Where("(expires_at IS NOT NULL AND expires_at <= ?) OR (expires_at IS NULL AND created_at <= ?)", now, cutoff).
-					Limit(100).
-					Find(&expiredSandbox).Error; sErr == nil {
-					for i := range expiredSandbox {
-						conv := expiredSandbox[i].ToPaymentSession()
-						pc.expireIfTimedOut(ctx, &conv, now)
-					}
-				}
-				pc.sweepPendingLiveSessions(ctx, now)
-				balSvc := pc.Balance
-				if balSvc == nil {
-					balSvc = &services.BalanceService{DB: pc.DB, Hub: pc.Hub}
-				}
-				go balSvc.SweepWaitingWithdrawals(ctx)
 			}
 		}
 	}()
 }
 
 // startPanelHistorySyncer syncs the latest 50 transactions from the upstream
-// aggregator panel on the configured System Settings interval for all active
-// approved SIMs and stores them in upstream_history_entries so both live and
-// demo deposits can verify immediately against local cached panel history.
+// aggregator panel on the configured interval for all active approved SIMs
+// and stores them in upstream_history_entries so both live and demo deposits
+// can verify immediately against local cached panel history.
 func (pc *PaymentController) startPanelHistorySyncer(ctx context.Context) {
 	go func() {
 		select {
@@ -396,7 +417,11 @@ func (pc *PaymentController) startPanelHistorySyncer(ctx context.Context) {
 			return
 		case <-time.After(5 * time.Second):
 		}
-		pc.syncAllActivePanelHistory(ctx)
+		if _, enabled := services.GetCronConfig(ctx, pc.DB, "panel_history_sync"); enabled {
+			start := time.Now()
+			pc.syncAllActivePanelHistory(ctx)
+			services.RecordCronRun(ctx, pc.DB, "panel_history_sync", time.Since(start), "Startup sync")
+		}
 		lastSyncAt := time.Now()
 
 		ticker := time.NewTicker(5 * time.Second)
@@ -406,9 +431,11 @@ func (pc *PaymentController) startPanelHistorySyncer(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				interval, _ := LoadHistorySyncSettings(ctx, pc.DB)
-				if now.Sub(lastSyncAt) >= interval {
+				interval, enabled := services.GetCronConfig(ctx, pc.DB, "panel_history_sync")
+				if enabled && now.Sub(lastSyncAt) >= interval {
+					start := time.Now()
 					pc.syncAllActivePanelHistory(ctx)
+					services.RecordCronRun(ctx, pc.DB, "panel_history_sync", time.Since(start), "Scheduled sync")
 					lastSyncAt = time.Now()
 				}
 			}
