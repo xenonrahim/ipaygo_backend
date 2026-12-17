@@ -123,6 +123,19 @@ func (ac *AuthController) PublicPartners(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"partners": partners})
 }
 
+// ClientIPInfo returns the caller's IP address and resolved GeoIP location.
+func (ac *AuthController) ClientIPInfo(c *gin.Context) {
+	ip := middleware.ExtractClientIP(c)
+	geo := utils.LookupIPGeo(c.Request.Context(), ip)
+	if geo == nil {
+		geo = &utils.IPGeoInfo{
+			IP:          ip,
+			CountryCode: utils.ExtractClientCountry(c),
+		}
+	}
+	c.JSON(http.StatusOK, geo)
+}
+
 func (ac *AuthController) SubmitKYC(c *gin.Context) {
 	var req kycSubmitRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

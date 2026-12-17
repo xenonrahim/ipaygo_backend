@@ -94,6 +94,7 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		api.POST("/auth/forgot-password", authCtrl.ForgotPassword)
 		api.POST("/auth/reset-password", authCtrl.ResetPassword)
 		api.GET("/auth/partners", authCtrl.PublicPartners)
+		api.GET("/auth/ip-info", authCtrl.ClientIPInfo)
 		api.GET("/brand-settings", brandCtrl.GetBrandSettings)
 		api.GET("/environment", envCtrl.GetEnvironment)
 
